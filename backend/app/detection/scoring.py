@@ -1,8 +1,3 @@
-
-
-
-
-
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -12,12 +7,9 @@ from backend.app.detection.schemas import DetectionResult, RuleResult, Severity
 
 @dataclass(frozen=True)
 class ScoringConfig:
-
-
     low_max: float = 25.0
     medium_max: float = 50.0
     high_max: float = 75.0
-
 
 
 def calculate_risk_score(
@@ -25,12 +17,6 @@ def calculate_risk_score(
     config: ScoringConfig | None = None,
     transaction_event_id: str = "",
 ) -> DetectionResult:
-
-
-
-
-
-
 
     if isinstance(config, str) and not transaction_event_id:
         transaction_event_id = config

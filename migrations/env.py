@@ -7,6 +7,8 @@ from backend.app.core.config import settings
 from backend.app.db.base import Base
 from backend.app.models import Alert, Transaction
 
+_ = (Alert, Transaction)
+
 config = context.config
 if config.config_file_name:
     fileConfig(config.config_file_name)
@@ -33,7 +35,9 @@ def run_migrations_online() -> None:
         poolclass=pool.NullPool,
     )
     with connectable.connect() as connection:
-        context.configure(connection=connection, target_metadata=target_metadata, compare_type=True)
+        context.configure(
+            connection=connection, target_metadata=target_metadata, compare_type=True
+        )
         with context.begin_transaction():
             context.run_migrations()
 

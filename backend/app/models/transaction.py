@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime
 from decimal import Decimal
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import DateTime, Integer, Numeric, String
 from sqlalchemy.dialects.postgresql import JSONB
@@ -10,6 +10,9 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 from sqlalchemy.types import JSON
 
 from backend.app.db.base import Base
+
+if TYPE_CHECKING:
+    from backend.app.models.alert import Alert
 
 
 class Transaction(Base):
@@ -36,7 +39,7 @@ class Transaction(Base):
         JSONB().with_variant(JSON(), "sqlite"), nullable=False
     )
 
-    alerts: Mapped[list["Alert"]] = relationship(
+    alerts: Mapped[list[Alert]] = relationship(
         "Alert",
         back_populates="transaction",
         lazy="selectin",

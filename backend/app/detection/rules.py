@@ -1,12 +1,7 @@
-
-
-
-
-
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
@@ -20,26 +15,28 @@ RULE_REPEATED_FAILURES = "REPEATED_FAILURES"
 
 def _parse_datetime(val: Any) -> datetime | None:
     if isinstance(val, datetime):
-        return val
-    if isinstance(val, str):
+        parsed = val
+    elif isinstance(val, str):
         try:
-            return datetime.fromisoformat(val)
+            parsed = datetime.fromisoformat(val)
         except (ValueError, TypeError):
             return None
-    return None
+    else:
+        return None
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        return parsed.replace(tzinfo=UTC)
+    return parsed.astimezone(UTC)
 
 
 @dataclass
 class DetectionConfig:
-
-
     currency_thresholds: dict[str, Decimal] = field(
         default_factory=lambda: {
-            "USD": Decimal("5000"),
-            "EUR": Decimal("4500"),
-            "GBP": Decimal("4000"),
-            "INR": Decimal("400000"),
-            "DEFAULT": Decimal("5000"),
+            "USD": Decimal(5000),
+            "EUR": Decimal(4500),
+            "GBP": Decimal(4000),
+            "INR": Decimal(400000),
+            "DEFAULT": Decimal(5000),
         }
     )
     large_transaction_multiplier_critical: float = 5.0
@@ -51,8 +48,10 @@ class DetectionConfig:
     failure_spike_rate_high: float = 0.65
     failure_spike_rate_critical: float = 0.8
 
+    volume_spike_window_minutes: int = 15
     volume_spike_multiplier: float = 3.0
-    volume_spike_min_baseline: int = 5
+    volume_spike_min_baseline: float = 0.01
+    volume_spike_min_baseline_samples: int = 5
     volume_spike_multiplier_high: float = 5.0
     volume_spike_multiplier_critical: float = 10.0
 
@@ -79,7 +78,7 @@ class DetectionConfig:
 
 
 def detect_large_transaction(
-    amount: Decimal | float | int | str | None,
+    amount: Decimal | float | str | None,
     currency: str | None,
     config: DetectionConfig | None = None,
 ) -> RuleResult:
@@ -129,7 +128,7 @@ def detect_large_transaction(
 
     curr_clean = currency.strip().upper()
     threshold = cfg.currency_thresholds.get(
-        curr_clean, cfg.currency_thresholds.get("DEFAULT", Decimal("5000"))
+        curr_clean, cfg.currency_thresholds.get("DEFAULT", Decimal(5000))
     )
 
     ratio = float(dec_amount / threshold)
@@ -200,30 +199,52 @@ def detect_payment_failure_spike(
 
     gw_clean = str(gateway).strip().lower()
     window_minutes = cfg.failure_spike_window_minutes
-    cutoff = reference_time - timedelta(minutes=window_minutes) if reference_time else None
+    reference_time = _parse_datetime(reference_time)
+    cutoff = (
+        reference_time - timedelta(minutes=window_minutes) if reference_time else None
+    )
 
     total_tx_ids: set[str] = set()
     failed_tx_ids: set[str] = set()
 
     for item in recent_transactions:
-        item_gw = item.get("gateway") if isinstance(item, dict) else getattr(item, "gateway", None)
+        item_gw = (
+            item.get("gateway")
+            if isinstance(item, dict)
+            else getattr(item, "gateway", None)
+        )
         if not item_gw or str(item_gw).strip().lower() != gw_clean:
             continue
 
         if cutoff is not None:
-            ts = item.get("occurred_at") or item.get("received_at") if isinstance(item, dict) else getattr(item, "occurred_at", None) or getattr(item, "received_at", None)
+            ts = (
+                item.get("occurred_at") or item.get("received_at")
+                if isinstance(item, dict)
+                else getattr(item, "occurred_at", None)
+                or getattr(item, "received_at", None)
+            )
             dt = _parse_datetime(ts)
-            if dt is not None and (dt < cutoff or (reference_time and dt > reference_time)):
+            if dt is not None and (
+                dt < cutoff or (reference_time and dt > reference_time)
+            ):
                 continue
 
-        tx_id = item.get("transaction_id") if isinstance(item, dict) else getattr(item, "transaction_id", None)
+        tx_id = (
+            item.get("transaction_id")
+            if isinstance(item, dict)
+            else getattr(item, "transaction_id", None)
+        )
         if not tx_id:
             continue
 
         str_tx_id = str(tx_id)
         total_tx_ids.add(str_tx_id)
 
-        status = item.get("status") if isinstance(item, dict) else getattr(item, "status", None)
+        status = (
+            item.get("status")
+            if isinstance(item, dict)
+            else getattr(item, "status", None)
+        )
         if status and str(status).strip().lower() == "failed":
             failed_tx_ids.add(str_tx_id)
 
@@ -245,6 +266,7 @@ def detect_payment_failure_spike(
                 "total_count": total_count,
                 "failed_count": failed_count,
                 "min_sample_size": cfg.failure_spike_min_sample_size,
+                "window_minutes": cfg.failure_spike_window_minutes,
             },
         )
 
@@ -266,6 +288,7 @@ def detect_payment_failure_spike(
                 "failed_count": failed_count,
                 "failure_rate": round(rate, 4),
                 "threshold": cfg.failure_spike_rate_threshold,
+                "window_minutes": cfg.failure_spike_window_minutes,
             },
         )
 
@@ -294,6 +317,7 @@ def detect_payment_failure_spike(
             "failed_count": failed_count,
             "failure_rate": round(rate, 4),
             "threshold": cfg.failure_spike_rate_threshold,
+            "window_minutes": cfg.failure_spike_window_minutes,
         },
     )
 
@@ -301,8 +325,9 @@ def detect_payment_failure_spike(
 def detect_volume_spike(
     gateway: str | None,
     current_count: int | None,
-    baseline_count: float | int | None,
+    baseline_count: float | None,
     config: DetectionConfig | None = None,
+    baseline_sample_count: int | None = None,
 ) -> RuleResult:
     cfg = config or DetectionConfig()
 
@@ -319,6 +344,11 @@ def detect_volume_spike(
     try:
         curr_c = float(current_count)
         base_c = float(baseline_count)
+        sample_count = (
+            int(baseline_sample_count)
+            if baseline_sample_count is not None
+            else int(base_c)
+        )
     except (TypeError, ValueError):
         return RuleResult(
             rule_code=RULE_TRANSACTION_VOLUME_SPIKE,
@@ -329,21 +359,28 @@ def detect_volume_spike(
             details={"current_count": current_count, "baseline_count": baseline_count},
         )
 
-    if base_c < cfg.volume_spike_min_baseline:
+    if (
+        base_c < cfg.volume_spike_min_baseline
+        or sample_count < cfg.volume_spike_min_baseline_samples
+    ):
         return RuleResult(
             rule_code=RULE_TRANSACTION_VOLUME_SPIKE,
             triggered=False,
             severity=Severity.LOW,
             weight=0.0,
             reason=(
-                f"Baseline count ({base_c:.1f}) is below minimum requirement "
-                f"({cfg.volume_spike_min_baseline}) for gateway '{gateway}'"
+                f"Historical volume baseline is below minimum requirement for gateway '{gateway}' "
+                f"(expected per window={base_c:.3f}, samples={sample_count}, "
+                f"minimum samples={cfg.volume_spike_min_baseline_samples})"
             ),
             details={
                 "gateway": gateway,
                 "current_count": curr_c,
                 "baseline_count": base_c,
+                "baseline_sample_count": sample_count,
                 "min_baseline": cfg.volume_spike_min_baseline,
+                "min_baseline_samples": cfg.volume_spike_min_baseline_samples,
+                "window_minutes": cfg.volume_spike_window_minutes,
             },
         )
 
@@ -363,8 +400,10 @@ def detect_volume_spike(
                 "gateway": gateway,
                 "current_count": curr_c,
                 "baseline_count": base_c,
+                "baseline_sample_count": sample_count,
                 "ratio": round(ratio, 2),
                 "threshold": cfg.volume_spike_multiplier,
+                "window_minutes": cfg.volume_spike_window_minutes,
             },
         )
 
@@ -391,8 +430,10 @@ def detect_volume_spike(
             "gateway": gateway,
             "current_count": curr_c,
             "baseline_count": base_c,
+            "baseline_sample_count": sample_count,
             "ratio": round(ratio, 2),
             "threshold": cfg.volume_spike_multiplier,
+            "window_minutes": cfg.volume_spike_window_minutes,
         },
     )
 
@@ -417,27 +458,49 @@ def detect_repeated_failures(
 
     target_txn_id = str(transaction_id).strip()
     window_minutes = cfg.repeated_failures_window_minutes
-    cutoff = reference_time - timedelta(minutes=window_minutes) if reference_time else None
+    reference_time = _parse_datetime(reference_time)
+    cutoff = (
+        reference_time - timedelta(minutes=window_minutes) if reference_time else None
+    )
 
     failed_event_ids: set[str] = set()
     anon_failed_count = 0
 
     for item in recent_transactions:
-        item_txn = item.get("transaction_id") if isinstance(item, dict) else getattr(item, "transaction_id", None)
+        item_txn = (
+            item.get("transaction_id")
+            if isinstance(item, dict)
+            else getattr(item, "transaction_id", None)
+        )
         if item_txn and str(item_txn).strip() != target_txn_id:
             continue
 
-        status = item.get("status") if isinstance(item, dict) else getattr(item, "status", None)
+        status = (
+            item.get("status")
+            if isinstance(item, dict)
+            else getattr(item, "status", None)
+        )
         if not status or str(status).strip().lower() != "failed":
             continue
 
         if cutoff is not None:
-            ts = item.get("occurred_at") or item.get("received_at") if isinstance(item, dict) else getattr(item, "occurred_at", None) or getattr(item, "received_at", None)
+            ts = (
+                item.get("occurred_at") or item.get("received_at")
+                if isinstance(item, dict)
+                else getattr(item, "occurred_at", None)
+                or getattr(item, "received_at", None)
+            )
             dt = _parse_datetime(ts)
-            if dt is not None and (dt < cutoff or (reference_time and dt > reference_time)):
+            if dt is not None and (
+                dt < cutoff or (reference_time and dt > reference_time)
+            ):
                 continue
 
-        event_id = item.get("event_id") if isinstance(item, dict) else getattr(item, "event_id", None)
+        event_id = (
+            item.get("event_id")
+            if isinstance(item, dict)
+            else getattr(item, "event_id", None)
+        )
         if event_id:
             failed_event_ids.add(str(event_id))
         else:

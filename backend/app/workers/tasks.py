@@ -2,20 +2,19 @@ from __future__ import annotations
 
 import logging
 import time
-from datetime import UTC, datetime, timedelta
-from decimal import Decimal
+from datetime import datetime, timedelta
 from typing import Any
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from backend.app.db.session import SessionLocal
+from backend.app.detection.engine import AnomalyDetectionEngine
 from backend.app.models.transaction import Transaction
+from backend.app.services.alerts import persist_alerts
 from backend.app.workers.celery_app import celery_app
 
 logger = logging.getLogger(__name__)
-
-
 
 
 HISTORY_WINDOW_MINUTES: int = 60
@@ -55,15 +54,19 @@ def _load_gateway_history(
     window_end: datetime,
 ) -> list[dict[str, Any]]:
 
-    rows = db.execute(
-        select(Transaction)
-        .where(
-            Transaction.gateway == gateway,
-            Transaction.occurred_at >= window_start,
-            Transaction.occurred_at <= window_end,
+    rows = (
+        db.execute(
+            select(Transaction)
+            .where(
+                Transaction.gateway == gateway,
+                Transaction.occurred_at >= window_start,
+                Transaction.occurred_at <= window_end,
+            )
+            .order_by(Transaction.occurred_at.desc())
         )
-        .order_by(Transaction.occurred_at.desc())
-    ).scalars().all()
+        .scalars()
+        .all()
+    )
     return [_serialize_transaction(r) for r in rows]
 
 
@@ -74,15 +77,19 @@ def _load_txn_id_history(
     window_end: datetime,
 ) -> list[dict[str, Any]]:
 
-    rows = db.execute(
-        select(Transaction)
-        .where(
-            Transaction.transaction_id == transaction_id,
-            Transaction.occurred_at >= window_start,
-            Transaction.occurred_at <= window_end,
+    rows = (
+        db.execute(
+            select(Transaction)
+            .where(
+                Transaction.transaction_id == transaction_id,
+                Transaction.occurred_at >= window_start,
+                Transaction.occurred_at <= window_end,
+            )
+            .order_by(Transaction.occurred_at.desc())
         )
-        .order_by(Transaction.occurred_at.desc())
-    ).scalars().all()
+        .scalars()
+        .all()
+    )
     return [_serialize_transaction(r) for r in rows]
 
 
@@ -91,15 +98,21 @@ def _count_gateway_transactions(
     gateway: str,
     window_start: datetime,
     window_end: datetime,
+    *,
+    end_exclusive: bool = False,
 ) -> int:
-
+    end_condition = (
+        Transaction.occurred_at < window_end
+        if end_exclusive
+        else Transaction.occurred_at <= window_end
+    )
     result = db.execute(
         select(func.count())
         .select_from(Transaction)
         .where(
             Transaction.gateway == gateway,
             Transaction.occurred_at >= window_start,
-            Transaction.occurred_at <= window_end,
+            end_condition,
         )
     ).scalar()
     return result or 0
@@ -120,7 +133,6 @@ def process_payment_event(self, event_id: str) -> dict[str, Any]:
 
     db: Session = SessionLocal()
     try:
-
         txn = _load_transaction(db, event_id)
         if txn is None:
             logger.warning(
@@ -128,29 +140,35 @@ def process_payment_event(self, event_id: str) -> dict[str, Any]:
                 "deleted or the persistence step failed. Skipping.",
                 event_id,
             )
-            return {"status": "skipped", "reason": "transaction_not_found", "event_id": event_id}
+            return {
+                "status": "skipped",
+                "reason": "transaction_not_found",
+                "event_id": event_id,
+            }
 
         txn_data = _serialize_transaction(txn)
         txn_db_id = txn.id
-
 
         now = txn.occurred_at
         history_start = now - timedelta(minutes=HISTORY_WINDOW_MINUTES)
         baseline_start = now - timedelta(minutes=BASELINE_WINDOW_MINUTES)
 
-
         gateway_txns = _load_gateway_history(db, txn.gateway, history_start, now)
-
-
 
         volume_start = now - timedelta(minutes=VOLUME_WINDOW_MINUTES)
         gateway_current_count = _count_gateway_transactions(
-            db, txn.gateway, volume_start, now,
+            db,
+            txn.gateway,
+            volume_start,
+            now,
         )
         gateway_baseline_total = _count_gateway_transactions(
-            db, txn.gateway, baseline_start, volume_start,
+            db,
+            txn.gateway,
+            baseline_start,
+            volume_start,
+            end_exclusive=True,
         )
-
 
         baseline_duration_minutes = max(
             1, int((volume_start - baseline_start).total_seconds() / 60)
@@ -159,7 +177,6 @@ def process_payment_event(self, event_id: str) -> dict[str, Any]:
             gateway_baseline_total * VOLUME_WINDOW_MINUTES / baseline_duration_minutes
         )
 
-
         txn_id_txns = _load_txn_id_history(db, txn.transaction_id, history_start, now)
 
         history = {
@@ -167,47 +184,21 @@ def process_payment_event(self, event_id: str) -> dict[str, Any]:
             "txn_id_transactions": txn_id_txns,
             "gateway_current_count": gateway_current_count,
             "gateway_baseline_count": gateway_baseline_count,
+            "gateway_baseline_sample_count": gateway_baseline_total,
         }
 
-
-        try:
-            from backend.app.detection.engine import AnomalyDetectionEngine
-
-            engine = AnomalyDetectionEngine()
-            result = engine.evaluate(txn_data, history)
-        except ImportError:
-
-            logger.info(
-                "Detection engine not available; skipping analysis for %s",
-                event_id,
-            )
-            elapsed = time.monotonic() - start_time
-            return {
-                "status": "processed",
-                "detection": "unavailable",
-                "event_id": event_id,
-                "elapsed_seconds": round(elapsed, 4),
-            }
-
+        engine = AnomalyDetectionEngine()
+        result = engine.evaluate(txn_data, history)
 
         alerts_created = 0
         if result.has_anomalies:
-            try:
-                from backend.app.services.alerts import persist_alerts
-
-                alerts_created = persist_alerts(
-                    db=db,
-                    transaction_db_id=txn_db_id,
-                    event_id=event_id,
-                    detection_result=result,
-                )
-            except ImportError:
-                logger.info(
-                    "Alert persistence not available; %d anomalies detected "
-                    "but not persisted for %s",
-                    len(result.triggered_rules),
-                    event_id,
-                )
+            alerts_created = persist_alerts(
+                db=db,
+                transaction_db_id=txn_db_id,
+                event_id=event_id,
+                detection_result=result,
+                detected_at=txn.occurred_at,
+            )
 
         elapsed = time.monotonic() - start_time
         logger.info(
@@ -232,7 +223,7 @@ def process_payment_event(self, event_id: str) -> dict[str, Any]:
         }
 
     except Exception as exc:
-        logger.exception("Error processing event %s: %s", event_id, exc)
+        logger.exception("Error processing event %s", event_id)
         try:
             self.retry(exc=exc)
         except self.MaxRetriesExceededError:

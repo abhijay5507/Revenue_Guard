@@ -1,4 +1,3 @@
-
 from __future__ import annotations
 
 from enum import Enum
@@ -8,8 +7,6 @@ from pydantic import BaseModel, ConfigDict, Field
 
 
 class Severity(str, Enum):
-
-
     LOW = "LOW"
     MEDIUM = "MEDIUM"
     HIGH = "HIGH"
@@ -17,8 +14,6 @@ class Severity(str, Enum):
 
 
 class RuleResult(BaseModel):
-
-
     model_config = ConfigDict(frozen=True)
 
     rule_code: str = Field(description="Unique rule identifier, e.g. LARGE_TRANSACTION")
@@ -26,12 +21,12 @@ class RuleResult(BaseModel):
     severity: Severity = Field(description="Severity when triggered")
     weight: float = Field(ge=0, le=100, description="Weight for risk scoring")
     reason: str = Field(description="Human-readable explanation")
-    details: dict[str, Any] = Field(default_factory=dict, description="Additional context")
+    details: dict[str, Any] = Field(
+        default_factory=dict, description="Additional context"
+    )
 
 
 class DetectionResult(BaseModel):
-
-
     model_config = ConfigDict(frozen=True)
 
     transaction_event_id: str

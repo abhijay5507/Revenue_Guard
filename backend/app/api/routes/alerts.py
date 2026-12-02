@@ -1,8 +1,8 @@
-
 from __future__ import annotations
 
 import logging
 from datetime import datetime
+from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.orm import Session
@@ -27,14 +27,30 @@ router = APIRouter(prefix="/alerts", tags=["alerts"])
 
 @router.get("", response_model=AlertListResponse)
 def list_alerts(
-    severity: str | None = Query(default=None, description="Filter by severity: LOW, MEDIUM, HIGH, CRITICAL"),
-    alert_status: str | None = Query(default=None, alias="status", description="Filter by status: OPEN, ACKNOWLEDGED, RESOLVED"),
-    date_from: datetime | None = Query(default=None, description="Filter alerts created after this ISO 8601 timestamp"),
-    date_to: datetime | None = Query(default=None, description="Filter alerts created before this ISO 8601 timestamp"),
-    offset: int = Query(default=0, ge=0, description="Pagination offset"),
-    limit: int = Query(default=50, ge=1, le=200, description="Page size"),
-    db: Session = Depends(get_db),
+    db: Annotated[Session, Depends(get_db)],
+    severity: Annotated[
+        str | None, Query(pattern="(?i)^(LOW|MEDIUM|HIGH|CRITICAL)$")
+    ] = None,
+    alert_status: Annotated[
+        str | None, Query(alias="status", pattern="(?i)^(OPEN|ACKNOWLEDGED|RESOLVED)$")
+    ] = None,
+    date_from: Annotated[
+        datetime | None,
+        Query(description="Filter alerts created after this ISO 8601 timestamp"),
+    ] = None,
+    date_to: Annotated[
+        datetime | None,
+        Query(description="Filter alerts created before this ISO 8601 timestamp"),
+    ] = None,
+    offset: Annotated[int, Query(ge=0, description="Pagination offset")] = 0,
+    limit: Annotated[int, Query(ge=1, le=200, description="Page size")] = 50,
 ) -> AlertListResponse:
+
+    if date_from and date_to and date_from > date_to:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="date_from must be earlier than or equal to date_to",
+        )
 
     alerts, total = get_alerts(
         db,
@@ -55,7 +71,7 @@ def list_alerts(
 
 @router.get("/stats", response_model=AlertStatsResponse)
 def alert_statistics(
-    db: Session = Depends(get_db),
+    db: Annotated[Session, Depends(get_db)],
 ) -> AlertStatsResponse:
 
     stats = get_alert_stats(db)
@@ -65,7 +81,7 @@ def alert_statistics(
 @router.get("/{alert_id}", response_model=AlertResponse)
 def get_alert(
     alert_id: int,
-    db: Session = Depends(get_db),
+    db: Annotated[Session, Depends(get_db)],
 ) -> AlertResponse:
 
     alert = get_alert_by_id(db, alert_id)
@@ -81,7 +97,7 @@ def get_alert(
 def patch_alert_status(
     alert_id: int,
     body: AlertStatusUpdate,
-    db: Session = Depends(get_db),
+    db: Annotated[Session, Depends(get_db)],
 ) -> AlertResponse:
 
     try:

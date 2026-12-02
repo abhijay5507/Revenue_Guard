@@ -39,7 +39,11 @@ def test_health_and_db_health(client, monkeypatch):
 def test_metadata_and_signed_webhook(client):
     assert "transactions" in Transaction.metadata.tables
     body, signature = signed(event_payload())
-    response = client.post("/api/v1/webhooks/payment", content=body, headers={"X-RevenueGuard-Signature": signature})
+    response = client.post(
+        "/api/v1/webhooks/payment",
+        content=body,
+        headers={"X-RevenueGuard-Signature": signature},
+    )
     assert response.status_code == 200
     assert response.json()["status"] == "accepted"
 
@@ -60,23 +64,67 @@ def test_signed_webhook_accepts_provider_extra_fields(client):
 def test_missing_or_invalid_signature_rejected(client):
     body, _ = signed(event_payload())
     assert client.post("/api/v1/webhooks/payment", content=body).status_code == 401
-    assert client.post("/api/v1/webhooks/payment", content=body, headers={"X-RevenueGuard-Signature": "bad"}).status_code == 401
+    assert (
+        client.post(
+            "/api/v1/webhooks/payment",
+            content=body,
+            headers={"X-RevenueGuard-Signature": "bad"},
+        ).status_code
+        == 401
+    )
 
 
 def test_invalid_payload_rejected(client):
     payload = event_payload()
     payload["amount"] = "not-a-number"
     body, signature = signed(payload)
-    assert client.post("/api/v1/webhooks/payment", content=body, headers={"X-RevenueGuard-Signature": signature}).status_code == 422
+    assert (
+        client.post(
+            "/api/v1/webhooks/payment",
+            content=body,
+            headers={"X-RevenueGuard-Signature": signature},
+        ).status_code
+        == 422
+    )
 
 
 def test_duplicate_event_is_idempotent(client):
     body, signature = signed(event_payload())
     headers = {"X-RevenueGuard-Signature": signature}
-    assert client.post("/api/v1/webhooks/payment", content=body, headers=headers).json()["status"] == "accepted"
+    assert (
+        client.post("/api/v1/webhooks/payment", content=body, headers=headers).json()[
+            "status"
+        ]
+        == "accepted"
+    )
     duplicate = client.post("/api/v1/webhooks/payment", content=body, headers=headers)
     assert duplicate.status_code == 200
     assert duplicate.json()["status"] == "already_received"
+    with client.testing_sessions() as db:
+        assert db.scalar(select(func.count()).select_from(Transaction)) == 1
+
+
+def test_duplicate_delivery_retries_failed_enqueue(client, monkeypatch):
+    attempts = []
+
+    def enqueue(event_id):
+        attempts.append(event_id)
+        if len(attempts) == 1:
+            raise RuntimeError("temporary queue outage")
+
+    monkeypatch.setattr(
+        "backend.app.api.routes.webhooks.process_payment_event.delay", enqueue
+    )
+    body, signature = signed(event_payload("evt_queue_retry"))
+    headers = {"X-RevenueGuard-Signature": signature}
+
+    first = client.post("/api/v1/webhooks/payment", content=body, headers=headers)
+    second = client.post("/api/v1/webhooks/payment", content=body, headers=headers)
+
+    assert first.status_code == 503
+    assert second.status_code == 200
+    assert second.json()["status"] == "already_received"
+    assert attempts == ["evt_queue_retry", "evt_queue_retry"]
     with client.testing_sessions() as db:
         assert db.scalar(select(func.count()).select_from(Transaction)) == 1
 
@@ -93,7 +141,10 @@ def test_queue_failure_is_reported_after_persistence(client, monkeypatch):
         headers={"X-RevenueGuard-Signature": signature},
     )
     assert response.status_code == 503
-    assert response.json()["detail"] == "Event was saved but downstream queue is unavailable"
+    assert (
+        response.json()["detail"]
+        == "Event was saved but downstream queue is unavailable"
+    )
 
 
 def test_service_reports_database_failure():
@@ -106,6 +157,7 @@ def test_service_reports_database_failure():
 
         def commit(self):
             from sqlalchemy.exc import OperationalError
+
             raise OperationalError("insert", {}, Exception("database unavailable"))
 
         def rollback(self):

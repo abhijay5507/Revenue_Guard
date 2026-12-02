@@ -1,4 +1,3 @@
-
 import sqlalchemy as sa
 from alembic import op
 from sqlalchemy.dialects import postgresql
@@ -25,9 +24,13 @@ def upgrade() -> None:
         sa.Column("browser", sa.String(100), nullable=True),
         sa.Column("country", sa.String(2), nullable=True),
         sa.Column("error_code", sa.String(100), nullable=True),
-        sa.Column("raw_payload", postgresql.JSONB(astext_type=sa.Text()), nullable=False),
+        sa.Column(
+            "raw_payload", postgresql.JSONB(astext_type=sa.Text()), nullable=False
+        ),
     )
-    op.create_index("ix_transactions_transaction_id", "transactions", ["transaction_id"])
+    op.create_index(
+        "ix_transactions_transaction_id", "transactions", ["transaction_id"]
+    )
     op.create_index("ix_transactions_occurred_at", "transactions", ["occurred_at"])
     op.create_index("ix_transactions_status", "transactions", ["status"])
     op.create_index("ix_transactions_gateway", "transactions", ["gateway"])

@@ -2,8 +2,7 @@ from __future__ import annotations
 
 import random
 import time
-from datetime import UTC, datetime, timedelta
-from decimal import Decimal
+from datetime import UTC, datetime
 
 from backend.app.detection.engine import AnomalyDetectionEngine
 
@@ -11,7 +10,6 @@ from backend.app.detection.engine import AnomalyDetectionEngine
 def run_benchmark():
     engine = AnomalyDetectionEngine()
     total_evals = 1000
-
 
     start = time.perf_counter()
     for i in range(total_evals):
@@ -41,38 +39,46 @@ def run_benchmark():
     print(f"Average Latency:   {avg_latency_ms:.4f} ms/eval")
     print(f"Throughput:        {ops_per_sec:.2f} evals/sec\n")
 
-
-
     rng = random.Random(42)
     labeled_samples = []
 
-
     for i in range(100):
-        labeled_samples.append(({
-            "event_id": f"norm_{i}",
-            "transaction_id": f"txn_norm_{i}",
-            "amount": rng.randint(10, 4500),
-            "currency": "USD",
-            "gateway": "stripe",
-            "status": "succeeded",
-            "occurred_at": datetime.now(UTC),
-        }, False))
-
+        labeled_samples.append(
+            (
+                {
+                    "event_id": f"norm_{i}",
+                    "transaction_id": f"txn_norm_{i}",
+                    "amount": rng.randint(10, 4500),
+                    "currency": "USD",
+                    "gateway": "stripe",
+                    "status": "succeeded",
+                    "occurred_at": datetime.now(UTC),
+                },
+                False,
+            )
+        )
 
     for i in range(50):
-        labeled_samples.append(({
-            "event_id": f"anom_{i}",
-            "transaction_id": f"txn_anom_{i}",
-            "amount": rng.randint(6000, 50000),
-            "currency": "USD",
-            "gateway": "stripe",
-            "status": "succeeded",
-            "occurred_at": datetime.now(UTC),
-        }, True))
+        labeled_samples.append(
+            (
+                {
+                    "event_id": f"anom_{i}",
+                    "transaction_id": f"txn_anom_{i}",
+                    "amount": rng.randint(6000, 50000),
+                    "currency": "USD",
+                    "gateway": "stripe",
+                    "status": "succeeded",
+                    "occurred_at": datetime.now(UTC),
+                },
+                True,
+            )
+        )
 
     tp = fp = tn = fn = 0
     for txn, true_label in labeled_samples:
-        res = engine.evaluate(txn, {"gateway_current_count": 10, "gateway_baseline_count": 10})
+        res = engine.evaluate(
+            txn, {"gateway_current_count": 10, "gateway_baseline_count": 10}
+        )
         pred_label = res.has_anomalies
         if pred_label and true_label:
             tp += 1

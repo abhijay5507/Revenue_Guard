@@ -1,5 +1,6 @@
 import json
 import logging
+from typing import Annotated
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
 from pydantic import ValidationError
@@ -18,29 +19,62 @@ router = APIRouter(prefix="/webhooks", tags=["webhooks"])
 @router.post("/payment")
 async def receive_payment(
     request: Request,
-    signature: str | None = Header(default=None, alias="X-RevenueGuard-Signature"),
-    db: Session = Depends(get_db),
+    db: Annotated[Session, Depends(get_db)],
+    signature: Annotated[str | None, Header(alias="X-RevenueGuard-Signature")] = None,
 ):
     body = await request.body()
     if not verify_signature(body, signature):
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid webhook signature")
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid webhook signature"
+        )
     try:
         payload = json.loads(body)
         if not isinstance(payload, dict):
-            raise ValueError("JSON event must be an object")
+            raise TypeError("JSON event must be an object")
         event = PaymentEvent.model_validate(payload)
-    except (json.JSONDecodeError, UnicodeDecodeError, ValueError, ValidationError):
-        raise HTTPException(status_code= status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Invalid payment event") from None
+    except (
+        json.JSONDecodeError,
+        UnicodeDecodeError,
+        TypeError,
+        ValueError,
+        ValidationError,
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Invalid payment event",
+        ) from None
     try:
         accepted = persist_event(db, event, payload)
     except TransactionStoreError:
-        logger.error("Payment event persistence failed for event %s", event.event_id)
-        raise HTTPException(status_code=503, detail="Event could not be persisted") from None
+        logger.exception(
+            "Payment event persistence failed",
+            extra={"event_id": event.event_id},
+        )
+        raise HTTPException(
+            status_code=503, detail="Event could not be persisted"
+        ) from None
     if not accepted:
+        try:
+            process_payment_event.delay(event.event_id)
+        except Exception:
+            logger.exception(
+                "Background enqueue retry failed",
+                extra={"event_id": event.event_id},
+            )
+            raise HTTPException(
+                status_code=503,
+                detail="Event was saved but downstream queue is unavailable",
+            ) from None
         return {"status": "already_received", "event_id": event.event_id}
     try:
         process_payment_event.delay(event.event_id)
     except Exception:
-        logger.error("Background enqueue failed for persisted event %s", event.event_id)
-        raise HTTPException(status_code=503, detail="Event was saved but downstream queue is unavailable") from None
+        logger.exception(
+            "Background enqueue failed for persisted event",
+            extra={"event_id": event.event_id},
+        )
+        raise HTTPException(
+            status_code=503,
+            detail="Event was saved but downstream queue is unavailable",
+        ) from None
     return {"status": "accepted", "event_id": event.event_id}

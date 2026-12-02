@@ -10,6 +10,8 @@ from backend.app.db.session import get_db
 from backend.app.main import app
 from backend.app.models import Alert, Transaction
 
+_ = (Alert, Transaction)
+
 
 @pytest.fixture
 def client(monkeypatch):
@@ -29,7 +31,10 @@ def client(monkeypatch):
             db.close()
 
     app.dependency_overrides[get_db] = override_db
-    monkeypatch.setattr("backend.app.api.routes.webhooks.process_payment_event.delay", lambda event_id: None)
+    monkeypatch.setattr(
+        "backend.app.api.routes.webhooks.process_payment_event.delay",
+        lambda event_id: None,
+    )
     old_secret = settings.webhook_secret
     settings.webhook_secret = "test-secret"
     with TestClient(app) as test_client:

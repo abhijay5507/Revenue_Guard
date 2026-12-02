@@ -15,7 +15,9 @@ class Settings(BaseSettings):
     postgres_host: str = "localhost"
     postgres_port: int = 5432
 
-    database_url: str = "postgresql+psycopg://revenueguard:revenueguard_dev@localhost:5432/revenueguard"
+    database_url: str = (
+        "postgresql+psycopg://revenueguard:revenueguard_dev@localhost:5432/revenueguard"
+    )
     redis_url: str = "redis://localhost:6379/0"
     webhook_secret: str = ""
 

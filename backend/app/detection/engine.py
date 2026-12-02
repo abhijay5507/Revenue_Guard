@@ -1,8 +1,7 @@
-
 from __future__ import annotations
 
 import logging
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 
 from backend.app.detection.rules import (
@@ -20,18 +19,20 @@ logger = logging.getLogger(__name__)
 
 def _parse_datetime(val: Any) -> datetime | None:
     if isinstance(val, datetime):
-        return val
-    if isinstance(val, str):
+        parsed = val
+    elif isinstance(val, str):
         try:
-            return datetime.fromisoformat(val)
+            parsed = datetime.fromisoformat(val)
         except (ValueError, TypeError):
             return None
-    return None
+    else:
+        return None
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        return parsed.replace(tzinfo=UTC)
+    return parsed.astimezone(UTC)
 
 
 class AnomalyDetectionEngine:
-
-
     def __init__(
         self,
         detection_config: DetectionConfig | None = None,
@@ -74,7 +75,6 @@ class AnomalyDetectionEngine:
 
         all_results: list[RuleResult] = []
 
-
         try:
             res_a = detect_large_transaction(
                 amount=amount,
@@ -83,8 +83,9 @@ class AnomalyDetectionEngine:
             )
             all_results.append(res_a)
         except Exception:
-            logger.exception("Failed evaluating Rule A (Large Transaction) for event %s", event_id)
-
+            logger.exception(
+                "Failed evaluating Rule A (Large Transaction) for event %s", event_id
+            )
 
         try:
             gw_txs = history.get("gateway_transactions", [])
@@ -96,8 +97,9 @@ class AnomalyDetectionEngine:
             )
             all_results.append(res_b)
         except Exception:
-            logger.exception("Failed evaluating Rule B (Failure Spike) for event %s", event_id)
-
+            logger.exception(
+                "Failed evaluating Rule B (Failure Spike) for event %s", event_id
+            )
 
         try:
             current_count = history.get("gateway_current_count")
@@ -110,11 +112,13 @@ class AnomalyDetectionEngine:
                 current_count=current_count,
                 baseline_count=baseline_count,
                 config=self.detection_config,
+                baseline_sample_count=history.get("gateway_baseline_sample_count"),
             )
             all_results.append(res_c)
         except Exception:
-            logger.exception("Failed evaluating Rule C (Volume Spike) for event %s", event_id)
-
+            logger.exception(
+                "Failed evaluating Rule C (Volume Spike) for event %s", event_id
+            )
 
         try:
             txn_txs = history.get("txn_id_transactions", [])
@@ -126,7 +130,9 @@ class AnomalyDetectionEngine:
             )
             all_results.append(res_d)
         except Exception:
-            logger.exception("Failed evaluating Rule D (Repeated Failures) for event %s", event_id)
+            logger.exception(
+                "Failed evaluating Rule D (Repeated Failures) for event %s", event_id
+            )
 
         triggered_rules = [r for r in all_results if r.triggered]
 

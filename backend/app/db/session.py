@@ -19,6 +19,7 @@ def get_db() -> Generator[Session, None, None]:
     finally:
         db.close()
 
+
 def test_database_connection() -> bool:
     with engine.connect() as connection:
         result = connection.execute(text("SELECT 1"))

@@ -2,15 +2,14 @@ services:
 
   postgres:
     image: postgres:18.6
-    container_name: revenueguard-postgres
 
     environment:
-      POSTGRES_DB: revenueguard
-      POSTGRES_USER: revenueguard
-      POSTGRES_PASSWORD: revenueguard_dev
+      POSTGRES_DB: ${POSTGRES_DB:-revenueguard}
+      POSTGRES_USER: ${POSTGRES_USER:-revenueguard}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-revenueguard_dev}
 
     ports:
-      - "5432:5432"
+      - "${POSTGRES_PUBLISHED_PORT:-5432}:5432"
 
     volumes:
       - postgres_data:/var/lib/postgresql
@@ -24,10 +23,9 @@ services:
 
   redis:
     image: redis:8.10.2-alpine
-    container_name: revenueguard-redis
 
     ports:
-      - "6379:6379"
+      - "${REDIS_PUBLISHED_PORT:-6379}:6379"
 
     volumes:
       - redis_data:/data

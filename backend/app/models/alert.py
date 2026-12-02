@@ -1,8 +1,7 @@
-
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import DateTime, Float, ForeignKey, Index, Integer, String, Text
 from sqlalchemy.dialects.postgresql import JSONB
@@ -11,10 +10,11 @@ from sqlalchemy.types import JSON
 
 from backend.app.db.base import Base
 
+if TYPE_CHECKING:
+    from backend.app.models.transaction import Transaction
+
 
 class Alert(Base):
-
-
     __tablename__ = "alerts"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
@@ -34,9 +34,7 @@ class Alert(Base):
     detection_details: Mapped[dict[str, Any]] = mapped_column(
         JSONB().with_variant(JSON(), "sqlite"), nullable=False, default=dict
     )
-    status: Mapped[str] = mapped_column(
-        String(20), nullable=False, default="OPEN"
-    )
+    status: Mapped[str] = mapped_column(String(20), nullable=False, default="OPEN")
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False
     )
@@ -47,8 +45,7 @@ class Alert(Base):
         DateTime(timezone=True), nullable=True
     )
 
-
-    transaction: Mapped["Transaction"] = relationship(
+    transaction: Mapped[Transaction] = relationship(
         "Transaction", back_populates="alerts", lazy="selectin"
     )
 

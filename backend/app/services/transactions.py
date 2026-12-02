@@ -13,7 +13,6 @@ class TransactionStoreError(Exception):
 
 def persist_event(db: Session, event: PaymentEvent, raw_payload: dict) -> bool:
 
-
     transaction_fields = {
         "event_id",
         "transaction_id",
@@ -38,7 +37,11 @@ def persist_event(db: Session, event: PaymentEvent, raw_payload: dict) -> bool:
         return True
     except IntegrityError:
         db.rollback()
-        if db.query(Transaction.id).filter(Transaction.event_id == event.event_id).first():
+        if (
+            db.query(Transaction.id)
+            .filter(Transaction.event_id == event.event_id)
+            .first()
+        ):
             return False
         raise TransactionStoreError("Event persistence constraint failed") from None
     except SQLAlchemyError:

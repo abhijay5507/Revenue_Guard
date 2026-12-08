@@ -1,18 +1,18 @@
 # RevenueGuard
 
-RevenueGuard is a real-time payment monitoring backend. It accepts signed payment events, stores them in PostgreSQL, evaluates them asynchronously for unusual patterns, and provides an API for investigating and managing alerts.
+RevenueGuard is a real-time payment monitoring backend. It validates signed payment webhooks, stores events in PostgreSQL, evaluates transactions with a trained Isolation Forest in a Celery worker, and exposes persistent alerts through a REST API.
 
-Risk scores are explainable heuristic indicators. They are not calibrated fraud probabilities and should not be used alone to approve or reject payments.
+The unsupervised model flags transactions that differ from its synthetic normal training data. Scores and benchmark results are not calibrated fraud probabilities or evidence of production fraud accuracy.
 
-## What it does
+## Features
 
-- Verifies webhook signatures using HMAC-SHA256 and a shared secret.
-- Validates payment events and stores each provider event idempotently.
-- Queues processing through Celery and Redis after the database transaction is committed.
-- Detects large payments, gateway failure spikes, transaction volume spikes, and repeated failures.
-- Calculates a 0–100 risk score, severity, and reasons for each triggered rule.
-- Persists alerts with fingerprints to prevent duplicates and exposes alert query and status APIs.
-- Generates reproducible synthetic payment scenarios for local demonstrations and evaluation.
+- HMAC-SHA256 webhook verification and idempotent event persistence.
+- Asynchronous event processing through Celery with Redis as the broker.
+- Offline Isolation Forest training with a reproducible synthetic normal dataset.
+- Shared deterministic feature extraction at training and inference time.
+- Held-out reference-score calibration and explainable model details in alerts.
+- Deduplicated persistent alerts and APIs for querying and managing alert status.
+- Synthetic scenario generation and a benchmark with confusion matrix, precision, recall, false-positive rate, latency, and throughput.
 
 ## Technology stack
 
@@ -21,74 +21,77 @@ Risk scores are explainable heuristic indicators. They are not calibrated fraud 
 | Python 3.13 | Application and tooling runtime |
 | FastAPI and Uvicorn | HTTP API and ASGI server |
 | Pydantic | Webhook validation and API schemas |
-| SQLAlchemy | Database models, sessions, and queries |
+| SQLAlchemy and Alembic | PostgreSQL ORM, sessions, and schema history |
 | PostgreSQL | Durable transaction and alert storage |
-| Alembic | Versioned database schema migrations |
-| Celery | Asynchronous payment event processing |
-| Redis | Celery task broker |
-| Pytest | Unit, integration, API, and end-to-end tests |
+| Celery and Redis | Asynchronous processing and task broker |
+| scikit-learn | Isolation Forest and feature preprocessing |
+| NumPy, SciPy, and joblib | Model arrays, scientific routines, and trusted local artifact persistence |
+| Pytest and Ruff | Automated tests and linting |
 | Docker Compose | Local PostgreSQL and Redis services |
 
-Docker Compose starts PostgreSQL and Redis. The FastAPI application and Celery worker run as local Python processes during development.
+Docker Compose starts PostgreSQL and Redis. FastAPI and Celery run as local Python processes during development.
 
 ## Architecture
 
 ```mermaid
 flowchart LR
-    P[Payment provider or mock generator] -->|Signed HTTP event| A[FastAPI webhook]
+    P[Payment provider or mock sender] -->|Signed event| A[FastAPI webhook]
     A -->|Validate and commit| D[(PostgreSQL)]
     A -->|Queue event id| R[(Redis)]
     R --> C[Celery worker]
-    C -->|Load history| D
-    C --> E[Detection engine and risk scoring]
-    E -->|Persist fingerprinted alerts| D
-    U[Operator or client] -->|List, inspect, update| API[Alert API]
+    C -->|Load transaction and prior history| D
+    C --> F[Shared feature extraction]
+    F --> I[Cached Isolation Forest inference]
+    I --> S[Calibrated score and severity]
+    S -->|Anomalies only| D
+    U[Operator or client] --> API[Alert management API]
     API --> D
 ```
 
-The webhook validates the signature against the exact request body, validates the event, and commits the transaction before submitting a task. Duplicate event ids do not create duplicate transaction rows. If queue submission fails after persistence, the endpoint responds with an error; a provider retry can enqueue the existing event again. The worker loads historical records, evaluates the rules, calculates a score, and stores any alerts. Fingerprints and a database uniqueness constraint protect alert persistence from concurrent duplicate task execution.
+The webhook validates the signature against the exact request body, validates the payment event, and commits the transaction before queuing the event id. If queue submission fails, a provider retry can enqueue the already-persisted event without creating another transaction. The worker reads only historical records with an `occurred_at` earlier than the target event, computes features, evaluates the loaded model, and persists an alert when `IsolationForest.predict` returns `-1`. Database uniqueness and event-based fingerprints preserve alert idempotency. Model training never occurs in an API request or Celery task.
 
-## Detection and scoring
+## Model and features
 
-The default rules are configured in `backend/app/detection/rules.py`:
+RevenueGuard uses scikit-learn's `IsolationForest` as its primary detector. The model is trained offline on synthetic normal events. It is unsupervised: training does not use fraud labels or the event's scenario label. `event_id`, `transaction_id`, and scenario labels are excluded from model input.
 
-| Rule | Default behavior |
-| --- | --- |
-| Large transaction | Currency-specific thresholds (USD 5,000; EUR 4,500; GBP 4,000; INR 400,000; fallback USD-equivalent 5,000) |
-| Payment failure spike | At least 10 distinct transaction ids and a failure rate of 50% or higher per gateway over 15 minutes |
-| Transaction volume spike | Current 15-minute gateway volume compared with the prior 24-hour rate, normalized to 15 minutes; requires 5 historical samples and at least 3x baseline |
-| Repeated failures | At least 3 failed events associated with the same transaction id over 60 minutes |
+The shared feature extractor produces:
 
-Rules include observation values and human-readable reasons in their results. Triggered rule weights are added once per rule code and capped at 100. Severity is mapped from the resulting score as LOW (0–25), MEDIUM (over 25–50), HIGH (over 50–75), or CRITICAL (over 75). Thresholds and weights can be adjusted through `DetectionConfig` and `ScoringConfig` in code; they are not currently environment settings.
+- Log-scaled amount and amount relative to the historical median for its currency.
+- Cyclical hour and weekday values.
+- Recent gateway transaction count, failure rate, and amount volume.
+- Current 15-minute gateway volume relative to its preceding 24-hour baseline.
+- Repeated failure count for the transaction identifier.
+- Current failure and pending status indicators.
+- Payment gateway, one-hot encoded with safe handling for unseen gateway names.
+
+Browser, country, and provider error code are not currently model features. Currency affects the historical amount normalization and fallback baseline. The feature names and order are stored in the artifact and checked at load time.
+
+The model's `predict` result decides whether an event triggers an alert. `score_samples` returns a raw ranking score where lower values are more abnormal. A 0–100 risk score is derived from the empirical lower-tail rank against a separate held-out normal reference set; it is not a probability. Alert decisions are clamped to scores of at least 75, while non-alert decisions are capped at 74. Existing LOW, MEDIUM, HIGH, and CRITICAL severity mapping is retained.
+
+Model parameters currently use a fixed seed and 7% contamination by default. Adjust the contamination setting only after evaluating the trade-off between false positives and missed anomalies on data relevant to the intended deployment.
 
 ## Repository layout
 
 ```text
-backend/app/api/routes/   Webhook and alert endpoints
-backend/app/core/         Environment-backed application settings
-backend/app/db/           SQLAlchemy base and database sessions
-backend/app/detection/    Detection rules, engine, schemas, and scoring
-backend/app/models/       Transaction and alert database models
-backend/app/schemas/      Incoming event and API response schemas
-backend/app/security/     Webhook signature verification
-backend/app/services/     Transaction persistence and alert queries
-backend/app/workers/      Celery configuration and processing task
-migrations/               Alembic environment and schema revisions
-mock/                     Scenario generator and synthetic benchmark
-tests/                    Automated test suite
+backend/app/api/routes/       Webhook and alert endpoints
+backend/app/detection/        Features, model loading, inference, schemas, and training
+backend/app/models/           Transaction and alert SQLAlchemy models
+backend/app/services/         Transaction persistence and alert queries
+backend/app/workers/          Celery configuration and event processing task
+migrations/                   Alembic environment and schema history
+mock/                         Synthetic event generator and model benchmark
+tests/                        Unit, integration, model, and end-to-end tests
+artifacts/                    Locally trained model and JSON metadata, ignored by Git
+ML_MODEL_GUIDE.md             Model design, training, evaluation, and limitations
 ```
 
-## Requirements
+## Requirements and setup
 
 - Python 3.13
 - Docker Desktop with Docker Compose
 - Git
 
-The API and worker run on the host; Docker Compose provides PostgreSQL and Redis. The API documentation is served by FastAPI at `/docs` and `/openapi.json`.
-
-## Local setup on Windows PowerShell
-
-Run from the repository directory:
+In Windows PowerShell, run these commands from the repository directory:
 
 ```powershell
 Copy-Item .env.example .env
@@ -97,9 +100,9 @@ python -m venv .venv
 python -m pip install -r requirements.txt
 ```
 
-Edit `.env` and set `WEBHOOK_SECRET` to a private random value. Keep `.env` out of version control. The example database credentials are for local development only. If you change the database password or port, update `DATABASE_URL` to match.
+Set `WEBHOOK_SECRET` in `.env` to a private random value. Do not commit `.env`. The sample database credentials are for local development; keep the Compose settings and `DATABASE_URL` consistent if you change the password or port.
 
-Start the infrastructure and confirm it is ready:
+Start PostgreSQL and Redis and confirm their status:
 
 ```powershell
 docker compose up -d
@@ -108,9 +111,9 @@ docker compose exec postgres pg_isready -U revenueguard -d revenueguard
 docker compose exec redis redis-cli ping
 ```
 
-Compose publishes PostgreSQL on port 5432 and Redis on port 6379 by default. If either host port is occupied, configure alternate ports in `.env` before starting Compose. For example, set `POSTGRES_PUBLISHED_PORT=5433` and `REDIS_PUBLISHED_PORT=6380`, then set the host ports in `DATABASE_URL` and `REDIS_URL` to 5433 and 6380 respectively.
+Compose publishes PostgreSQL on host port 5432 and Redis on 6379 by default. If those ports are occupied, set `POSTGRES_PUBLISHED_PORT` and `REDIS_PUBLISHED_PORT` in `.env` and update the corresponding host ports in `DATABASE_URL` and `REDIS_URL`.
 
-Apply the schema and check its state:
+Apply the schema:
 
 ```powershell
 python -m alembic upgrade head
@@ -118,46 +121,45 @@ python -m alembic heads
 python -m alembic current
 ```
 
-The current migration head is `0002_alerts`. Migrations are additive version history; avoid deleting or resetting the local database if it contains data you need.
+The current schema head is `0002_alerts`. The ML upgrade does not add a table or migration.
 
-## Run the application
+## Train and evaluate the model
 
-Activate the virtual environment in each terminal. Start the API in one PowerShell window:
+Training is an explicit offline step. Run it after installing dependencies and before starting a worker that will process events:
+
+```powershell
+python -m backend.app.detection.train --records 3000 --seed 42 --contamination 0.07
+```
+
+This creates `artifacts/isolation_forest.joblib` and `artifacts/isolation_forest.json`. The binary artifact contains the fitted preprocessing pipeline, model, feature schema, and held-out calibration scores. The JSON sidecar records model/version, scikit-learn version, training time, record counts, seed, feature names, contamination, threshold, and calibration method. Artifacts are ignored by Git; train locally or provision a trusted artifact before worker startup. If the file is missing or incompatible, processing fails clearly and does not train a replacement.
+
+Evaluate using a separate deterministic synthetic set and a different seed:
+
+```powershell
+python -m mock.benchmark
+```
+
+The benchmark includes normal, large payment, failure burst, volume spike, and repeated failure examples. It reports confusion matrix, precision, recall, false-positive rate, average feature-plus-model inference latency, and throughput. Metrics characterize only this synthetic dataset and are not production accuracy estimates.
+
+## Run the API and Celery worker
+
+Activate the virtual environment in each PowerShell terminal. Start the API:
 
 ```powershell
 uvicorn backend.app.main:app --reload
 ```
 
-Start a Celery worker in another window:
+In another terminal, start the worker after training the model:
 
 ```powershell
 celery -A backend.app.workers.celery_app:celery_app worker --pool=solo --loglevel=info
 ```
 
-The `solo` pool works well for local Windows development. The API listens at `http://127.0.0.1:8000`. Health checks are `GET /health` and `GET /health/db`. Interactive documentation is at `http://127.0.0.1:8000/docs`.
+The API listens at `http://127.0.0.1:8000`. Health endpoints are `/health` and `/health/db`; interactive documentation is at `/docs` and OpenAPI JSON is at `/openapi.json`.
 
-## Webhook contract
+## Send synthetic payment events
 
-Send a JSON object to `POST /api/v1/webhooks/payment` with the signature in `X-RevenueGuard-Signature`. The signature is the lowercase hexadecimal HMAC-SHA256 of the exact raw request body using `WEBHOOK_SECRET`; it may be sent as the hex digest or as `sha256=<hex digest>`.
-
-Required event fields:
-
-| Field | Meaning |
-| --- | --- |
-| `event_id` | Unique provider event identifier used for idempotency |
-| `transaction_id` | Payment identifier used to group repeated failures |
-| `event_type` | Provider event type |
-| `occurred_at` | Timezone-aware ISO 8601 timestamp |
-| `amount` | Non-negative decimal amount with up to 4 decimal places |
-| `currency` | Three-letter alphabetic currency code |
-| `status` | `succeeded`, `failed`, or `pending` |
-| `gateway` | Payment gateway name |
-
-Optional fields include `browser`, `country`, and `error_code`. Additional provider properties are accepted and retained in the raw payload. The mock generator signs requests correctly; see below for sample commands.
-
-## Generate synthetic payments
-
-The generator loads `WEBHOOK_SECRET` from the process environment or `.env`, signs each request, and submits to the local API. Examples:
+The mock generator reads `WEBHOOK_SECRET` from the process environment or `.env`, signs each request, and submits to the local webhook:
 
 ```powershell
 python -m mock.stream_transactions --scenario normal --count 20 --seed 42 --rate 5
@@ -168,18 +170,22 @@ python -m mock.stream_transactions --scenario repeated_failures --count 10 --see
 python -m mock.stream_transactions --scenario mixed --count 30 --seed 42 --rate 5
 ```
 
-`--rate` controls target event pacing in events per second. `--seed` makes random choices reproducible. The `normal` scenario supports `--anomaly-rate` to inject a chosen fraction of large-payment examples. Scenario labels are included in generated events for evaluation. The volume-spike scenario includes normal history before its burst.
+`--rate` sets target request pacing in events per second. `--seed` makes generated choices reproducible. The `normal` scenario also accepts `--anomaly-rate` to inject a fraction of large payments. Event IDs and labels help evaluation; scenario labels are never used in model feature extraction.
+
+## Webhook contract
+
+Send a JSON object to `POST /api/v1/webhooks/payment` with `X-RevenueGuard-Signature` set to the HMAC-SHA256 hex digest of the exact request body, using `WEBHOOK_SECRET`. A `sha256=` prefix is also accepted.
+
+Required fields are `event_id`, `transaction_id`, `event_type`, timezone-aware `occurred_at`, decimal `amount`, three-letter `currency`, `status` (`succeeded`, `failed`, or `pending`), and `gateway`. Optional fields include `browser`, `country`, and `error_code`; additional provider fields are retained in the raw payload.
 
 ## Alert API
 
-All endpoints are under `/api/v1/alerts`:
-
 | Method | Path | Behavior |
 | --- | --- | --- |
-| GET | `/api/v1/alerts` | List alerts; optional `severity`, `status`, `date_from`, and `date_to` filters; `offset` and `limit` pagination |
-| GET | `/api/v1/alerts/{alert_id}` | Return one alert |
-| PATCH | `/api/v1/alerts/{alert_id}` | Set status to `OPEN`, `ACKNOWLEDGED`, or `RESOLVED` |
-| GET | `/api/v1/alerts/stats` | Counts grouped by alert status, severity, and rule |
+| GET | `/api/v1/alerts` | List alerts with optional severity, status, and date filters; `offset` and `limit` pagination |
+| GET | `/api/v1/alerts/{alert_id}` | Retrieve an alert |
+| PATCH | `/api/v1/alerts/{alert_id}` | Set `OPEN`, `ACKNOWLEDGED`, or `RESOLVED` status |
+| GET | `/api/v1/alerts/stats` | Counts by status, severity, and detection code |
 
 PowerShell examples:
 
@@ -190,31 +196,23 @@ $alert = (Invoke-RestMethod "http://127.0.0.1:8000/api/v1/alerts?limit=1").alert
 Invoke-RestMethod -Method Patch -Uri "http://127.0.0.1:8000/api/v1/alerts/$($alert.id)" -ContentType "application/json" -Body '{"status":"ACKNOWLEDGED"}'
 ```
 
-## Tests and synthetic evaluation
+## Tests and code quality
 
 ```powershell
 python -m pip check
 python -m pytest tests -v
-python -m mock.benchmark
+ruff check backend mock migrations tests
 ```
 
-The tests use an isolated SQLite database and run the Celery task inline for deterministic coverage. They include detection rules, scoring, webhook signature and duplicate handling, alert APIs and persistence, migrations, and end-to-end event-to-alert flows. For local infrastructure verification, run the Compose services, apply migrations, start the API and worker, and send events with the mock generator.
+The test fixture trains a real deterministic Isolation Forest artifact in a temporary directory. It does not stub model predictions. Database and API tests use an isolated SQLite database; the production architecture still uses PostgreSQL, Redis, FastAPI, and Celery.
 
-The benchmark measures rule-engine execution time and evaluates a small labeled synthetic set. Its precision, recall, and false-positive rate describe only that constructed data. Detection execution time excludes database, task-queue, and network latency; benchmark results do not predict production performance or fraud accuracy.
-
-## Security and operational notes
+## Security and limitations
 
 - Use a strong private webhook secret and protect `.env`.
-- Webhook signatures use constant-time comparison and are checked before payload validation or persistence.
-- The alert management API currently has no authentication or authorization. Keep it on a trusted development network; add an access-control layer before exposing it publicly.
-- This backend does not call payment gateways, execute payments, or automatically block transactions.
-- Keep database credentials and port settings consistent between Compose and `DATABASE_URL`.
-- Persistent Compose volumes retain local database and Redis data. `docker compose down -v` deletes those volumes and should only be used when that data is disposable.
-
-## Current limitations
-
-- Detection thresholds and risk weights are code-configured, not loaded from a dashboard or runtime policy service.
-- Large-payment thresholds are currency-specific but amounts are not converted between currencies.
-- Repeated-failure detection uses `transaction_id` because the event schema has no customer identifier.
-- The volume rule compares the current observation window with a normalized prior 24-hour count, and requires at least five historical transaction samples.
-- Synthetic data is useful for demonstrations and regression checks, but does not represent live payment distributions.
+- Only load locally trusted joblib artifacts. Joblib files can execute code when deserialized; do not load artifacts from untrusted sources.
+- Alert management endpoints currently have no authentication or authorization. Restrict network access before exposing the API.
+- Scores are heuristic anomaly rankings, not fraud probabilities. Synthetic results do not represent live transaction distributions.
+- Model performance depends on representative normal training data, feature distributions, and contamination tuning. Current synthetic tests include false positives and missed anomaly examples.
+- Currency normalization uses each currency's historical baseline and does not convert currencies.
+- Repeated failure counts use `transaction_id`; no customer identifier is required or added.
+- The service does not execute payments or automatically block transactions.

@@ -131,7 +131,9 @@ def _failure_burst_events(
                 "event_id": _make_event_id(),
                 "transaction_id": _make_txn_id(),
                 "event_type": f"payment.{status}",
-                "occurred_at": base_time.isoformat(),
+                "occurred_at": (
+                    base_time - timedelta(seconds=count - i - 1)
+                ).isoformat(),
                 "amount": str(Decimal(rng.randint(500, 20000)) / 100),
                 "currency": rng.choice(CURRENCIES),
                 "status": status,
@@ -161,7 +163,9 @@ def _volume_spike_events(
                 "event_id": _make_event_id(),
                 "transaction_id": _make_txn_id(),
                 "event_type": f"payment.{status}",
-                "occurred_at": base_time.isoformat(),
+                "occurred_at": (
+                    base_time - timedelta(seconds=count - i - 1)
+                ).isoformat(),
                 "amount": str(Decimal(rng.randint(100, 50000)) / 100),
                 "currency": rng.choice(CURRENCIES),
                 "status": status,
@@ -188,7 +192,9 @@ def _repeated_failure_events(
                 "event_id": _make_event_id(),
                 "transaction_id": txn_id,
                 "event_type": "payment.failed",
-                "occurred_at": base_time.isoformat(),
+                "occurred_at": (
+                    base_time - timedelta(seconds=count - i - 1)
+                ).isoformat(),
                 "amount": str(Decimal(rng.randint(500, 20000)) / 100),
                 "currency": rng.choice(CURRENCIES),
                 "status": "failed",

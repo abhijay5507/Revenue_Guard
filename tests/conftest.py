@@ -7,8 +7,26 @@ from sqlalchemy.pool import StaticPool
 from backend.app.core.config import settings
 from backend.app.db.base import Base
 from backend.app.db.session import get_db
+from backend.app.detection import model as detection_model
+from backend.app.detection.train import train_model
 from backend.app.main import app
 from backend.app.models import Alert, Transaction
+
+
+@pytest.fixture(scope="session")
+def trained_test_model(tmp_path_factory):
+    artifact = tmp_path_factory.mktemp("model") / "isolation_forest.joblib"
+    train_model(records=600, seed=42, artifact_path=artifact)
+    return artifact
+
+
+@pytest.fixture(autouse=True)
+def use_trained_test_model(monkeypatch, trained_test_model):
+    monkeypatch.setattr(detection_model, "MODEL_ARTIFACT_PATH", trained_test_model)
+    detection_model.load_model.cache_clear()
+    yield
+    detection_model.load_model.cache_clear()
+
 
 _ = (Alert, Transaction)
 

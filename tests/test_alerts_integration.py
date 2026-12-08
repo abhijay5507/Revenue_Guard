@@ -33,7 +33,7 @@ def test_alert_persistence_and_deduplication(client):
             transaction_event_id=txn.event_id,
             triggered_rules=[
                 RuleResult(
-                    rule_code="LARGE_TRANSACTION",
+                    rule_code="ML_ANOMALY",
                     triggered=True,
                     severity=Severity.HIGH,
                     weight=65.0,
@@ -54,7 +54,7 @@ def test_alert_persistence_and_deduplication(client):
             .all()
         )
         assert len(alerts) == 1
-        assert alerts[0].rule_code == "LARGE_TRANSACTION"
+        assert alerts[0].rule_code == "ML_ANOMALY"
         assert alerts[0].status == "OPEN"
 
         created_again = persist_alerts(db, txn.id, txn.event_id, det_result)
@@ -68,84 +68,48 @@ def test_alert_persistence_and_deduplication(client):
         assert len(alerts_after) == 1
 
 
-def test_grouped_rule_fingerprints_deduplicate_one_observation_window():
-    detected_at = datetime(2026, 1, 1, 12, 1, tzinfo=UTC)
-    details = {"gateway": "stripe", "window_minutes": 15}
-
-    first = _make_fingerprint(
-        "PAYMENT_FAILURE_SPIKE",
-        "evt_first",
-        details=details,
-        detected_at=detected_at,
-    )
-    second = _make_fingerprint(
-        "PAYMENT_FAILURE_SPIKE",
-        "evt_second",
-        details=details,
-        detected_at=detected_at,
-    )
-    next_window = _make_fingerprint(
-        "PAYMENT_FAILURE_SPIKE",
-        "evt_third",
-        details=details,
-        detected_at=detected_at + timedelta(minutes=15),
-    )
-
-    assert first == second
-    assert first != next_window
+def test_fingerprint_is_stable_per_detection_and_event():
+    first = _make_fingerprint("ML_ANOMALY", "evt_first")
+    assert _make_fingerprint("ML_ANOMALY", "evt_first") == first
+    assert _make_fingerprint("ML_ANOMALY", "evt_second") != first
 
 
-def test_grouped_alerts_persist_once_across_multiple_events(client):
-    detected_at = datetime(2026, 1, 1, 12, 1, tzinfo=UTC)
+def test_alert_is_idempotent_per_event(client):
     with client.testing_sessions() as db:
         txn = Transaction(
-            event_id="evt_failure_group_first",
-            transaction_id="txn_failure_group_first",
-            event_type="payment.failed",
-            occurred_at=detected_at,
-            received_at=detected_at,
-            amount=40,
+            event_id="evt_ml_dedup",
+            transaction_id="txn_ml_dedup",
+            event_type="payment.succeeded",
+            occurred_at=datetime.now(UTC),
+            received_at=datetime.now(UTC),
+            amount=10000,
             currency="USD",
-            status="failed",
+            status="succeeded",
             gateway="stripe",
             raw_payload={},
         )
         db.add(txn)
         db.commit()
         db.refresh(txn)
-
-        def result_for(event_id):
-            return DetectionResult(
-                transaction_event_id=event_id,
-                triggered_rules=[
-                    RuleResult(
-                        rule_code="PAYMENT_FAILURE_SPIKE",
-                        triggered=True,
-                        severity=Severity.HIGH,
-                        weight=65,
-                        reason="Gateway failure rate exceeded threshold",
-                        details={"gateway": "stripe", "window_minutes": 15},
-                    )
-                ],
-                risk_score=65,
-                severity=Severity.HIGH,
-                reasons=["Gateway failure rate exceeded threshold"],
-            )
-
-        first = persist_alerts(
-            db, txn.id, txn.event_id, result_for(txn.event_id), detected_at
+        result = DetectionResult(
+            transaction_event_id=txn.event_id,
+            triggered_rules=[
+                RuleResult(
+                    rule_code="ML_ANOMALY",
+                    triggered=True,
+                    severity=Severity.HIGH,
+                    weight=80,
+                    reason="Isolation Forest marked an outlier",
+                    details={"model_version": "1.0.0"},
+                )
+            ],
+            risk_score=80,
+            severity=Severity.CRITICAL,
+            reasons=["Isolation Forest marked an outlier"],
         )
-        second = persist_alerts(
-            db,
-            txn.id,
-            "evt_failure_group_second",
-            result_for("evt_failure_group_second"),
-            detected_at,
-        )
-
-        assert first == 1
-        assert second == 0
-        assert len(db.query(Alert).all()) == 1
+        assert persist_alerts(db, txn.id, txn.event_id, result) == 1
+        assert persist_alerts(db, txn.id, txn.event_id, result) == 0
+        assert len(db.execute(select(Alert)).scalars().all()) == 1
 
 
 def test_alert_api_endpoints(client):
@@ -169,7 +133,7 @@ def test_alert_api_endpoints(client):
         alert = Alert(
             transaction_id=txn.id,
             fingerprint="fp_api_test",
-            rule_code="LARGE_TRANSACTION",
+            rule_code="ML_ANOMALY",
             severity="CRITICAL",
             risk_score=85.0,
             description="Exorbitant amount",
@@ -254,7 +218,7 @@ def test_full_process_payment_event_task(client, monkeypatch):
     with client.testing_sessions() as db:
         alerts = db.execute(select(Alert)).scalars().all()
         assert len(alerts) >= 1
-        assert alerts[0].rule_code == "LARGE_TRANSACTION"
+        assert alerts[0].rule_code == "ML_ANOMALY"
 
 
 def test_historical_volume_window_excludes_its_end_boundary(client):

@@ -5,6 +5,8 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
 
+ML_ANOMALY = "ML_ANOMALY"
+
 
 class Severity(str, Enum):
     LOW = "LOW"
@@ -16,7 +18,7 @@ class Severity(str, Enum):
 class RuleResult(BaseModel):
     model_config = ConfigDict(frozen=True)
 
-    rule_code: str = Field(description="Unique rule identifier, e.g. LARGE_TRANSACTION")
+    rule_code: str = Field(description="Detection identifier, for example ML_ANOMALY")
     triggered: bool = Field(description="Whether the rule was triggered")
     severity: Severity = Field(description="Severity when triggered")
     weight: float = Field(ge=0, le=100, description="Weight for risk scoring")

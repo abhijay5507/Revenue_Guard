@@ -9,11 +9,6 @@ from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from backend.app.detection.rules import (
-    RULE_PAYMENT_FAILURE_SPIKE,
-    RULE_REPEATED_FAILURES,
-    RULE_TRANSACTION_VOLUME_SPIKE,
-)
 from backend.app.models.alert import Alert
 
 logger = logging.getLogger(__name__)
@@ -22,29 +17,8 @@ logger = logging.getLogger(__name__)
 def _make_fingerprint(
     rule_code: str,
     event_id: str,
-    *,
-    details: dict[str, Any] | None = None,
-    detected_at: datetime | None = None,
 ) -> str:
-    identity = event_id
-    details = details or {}
-    group_key = None
-    if rule_code in {RULE_PAYMENT_FAILURE_SPIKE, RULE_TRANSACTION_VOLUME_SPIKE}:
-        group_key = details.get("gateway")
-    elif rule_code == RULE_REPEATED_FAILURES:
-        group_key = details.get("transaction_id")
-
-    if group_key and detected_at is not None:
-        timestamp = detected_at
-        if timestamp.tzinfo is None or timestamp.utcoffset() is None:
-            timestamp = timestamp.replace(tzinfo=UTC)
-        else:
-            timestamp = timestamp.astimezone(UTC)
-        window_minutes = max(1, int(details.get("window_minutes", 15)))
-        bucket = int(timestamp.timestamp() // (window_minutes * 60))
-        identity = f"{group_key}:{bucket}"
-
-    raw = f"{rule_code}:{identity}"
+    raw = f"{rule_code}:{event_id}"
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:64]
 
 
@@ -53,7 +27,6 @@ def persist_alerts(
     transaction_db_id: int,
     event_id: str,
     detection_result: Any,
-    detected_at: datetime | None = None,
 ) -> int:
 
     created = 0
@@ -63,8 +36,6 @@ def persist_alerts(
         fingerprint = _make_fingerprint(
             rule.rule_code,
             event_id,
-            details=rule.details,
-            detected_at=detected_at,
         )
 
         existing = db.execute(

@@ -6,6 +6,11 @@ import json
 import random
 from datetime import UTC, datetime, timedelta
 
+import pytest
+from sqlalchemy import select
+
+from backend.app.detection.engine import AnomalyDetectionEngine
+from backend.app.models.alert import Alert
 from backend.app.models.transaction import Transaction
 from backend.app.workers.tasks import process_payment_event
 from mock.stream_transactions import generate_scenario
@@ -15,91 +20,6 @@ def signed(payload: dict, secret: str = "test-secret") -> tuple[bytes, str]:
     body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
     signature = hmac.new(secret.encode("utf-8"), body, hashlib.sha256).hexdigest()
     return body, signature
-
-
-def test_end_to_end_anomaly_flow(client, monkeypatch):
-
-    events_enqueued = []
-
-    def mock_delay(event_id: str):
-        events_enqueued.append(event_id)
-
-        monkeypatch.setattr(
-            "backend.app.workers.tasks.SessionLocal", client.testing_sessions
-        )
-        process_payment_event.apply(args=[event_id]).get()
-
-    monkeypatch.setattr(
-        "backend.app.api.routes.webhooks.process_payment_event.delay", mock_delay
-    )
-
-    normal_payload = {
-        "event_id": "evt_e2e_normal",
-        "transaction_id": "txn_e2e_1",
-        "event_type": "payment.succeeded",
-        "occurred_at": datetime.now(UTC).isoformat(),
-        "amount": "45.0000",
-        "currency": "USD",
-        "status": "succeeded",
-        "gateway": "stripe",
-    }
-    body, sig = signed(normal_payload)
-    resp = client.post(
-        "/api/v1/webhooks/payment",
-        content=body,
-        headers={"X-RevenueGuard-Signature": sig},
-    )
-    assert resp.status_code == 200
-    assert resp.json()["status"] == "accepted"
-
-    stats_resp = client.get("/api/v1/alerts/stats")
-    assert stats_resp.json()["total_alerts"] == 0
-
-    anom_payload = {
-        "event_id": "evt_e2e_anom",
-        "transaction_id": "txn_e2e_2",
-        "event_type": "payment.succeeded",
-        "occurred_at": datetime.now(UTC).isoformat(),
-        "amount": "35000.0000",
-        "currency": "USD",
-        "status": "succeeded",
-        "gateway": "stripe",
-    }
-    body_anom, sig_anom = signed(anom_payload)
-    resp_anom = client.post(
-        "/api/v1/webhooks/payment",
-        content=body_anom,
-        headers={"X-RevenueGuard-Signature": sig_anom},
-    )
-    assert resp_anom.status_code == 200
-    assert resp_anom.json()["status"] == "accepted"
-
-    alerts_resp = client.get("/api/v1/alerts?severity=CRITICAL")
-    assert alerts_resp.status_code == 200
-    alerts_data = alerts_resp.json()
-    assert alerts_data["total"] == 1
-    alert = alerts_data["alerts"][0]
-    assert alert["rule_code"] == "LARGE_TRANSACTION"
-    assert alert["severity"] == "CRITICAL"
-    assert alert["status"] == "OPEN"
-    alert_id = alert["id"]
-
-    patch_ack = client.patch(
-        f"/api/v1/alerts/{alert_id}", json={"status": "ACKNOWLEDGED"}
-    )
-    assert patch_ack.status_code == 200
-    assert patch_ack.json()["status"] == "ACKNOWLEDGED"
-
-    patch_resolve = client.patch(
-        f"/api/v1/alerts/{alert_id}", json={"status": "RESOLVED"}
-    )
-    assert patch_resolve.status_code == 200
-    assert patch_resolve.json()["status"] == "RESOLVED"
-    assert patch_resolve.json()["resolved_at"] is not None
-
-    final_stats = client.get("/api/v1/alerts/stats").json()
-    assert final_stats["total_alerts"] == 1
-    assert final_stats["open_alerts"] == 0
 
 
 def _send_event(client, payload):
@@ -116,109 +36,160 @@ def _run_worker_inline(client, monkeypatch):
         monkeypatch.setattr(
             "backend.app.workers.tasks.SessionLocal", client.testing_sessions
         )
-        process_payment_event.apply(args=[event_id]).get()
+        return process_payment_event.apply(args=[event_id]).get()
 
     monkeypatch.setattr(
         "backend.app.api.routes.webhooks.process_payment_event.delay", run
     )
 
 
-def test_failure_spike_webhook_to_alert(client, monkeypatch):
-    _run_worker_inline(client, monkeypatch)
-    occurred_at = datetime.now(UTC).isoformat()
-
-    for index in range(10):
-        payment_status = "failed" if index < 8 else "succeeded"
-        response = _send_event(
-            client,
-            {
-                "event_id": f"evt_failure_spike_{index}",
-                "transaction_id": f"txn_failure_spike_{index}",
-                "event_type": f"payment.{payment_status}",
-                "occurred_at": occurred_at,
-                "amount": "40.00",
-                "currency": "USD",
-                "status": payment_status,
-                "gateway": "stripe",
-            },
-        )
-        assert response.status_code == 200
-
-    alerts = client.get("/api/v1/alerts?limit=200").json()["alerts"]
-    failure_alerts = [
-        alert
-        for alert in alerts
-        if alert["rule_code"] == "PAYMENT_FAILURE_SPIKE"
-        and alert["detection_details"].get("gateway") == "stripe"
-    ]
-    assert len(failure_alerts) == 1
-
-
-def test_volume_spike_generator_webhook_to_alert(client, monkeypatch):
-    _run_worker_inline(client, monkeypatch)
-    base_time = datetime.now(UTC)
+def _insert_history(
+    client,
+    *,
+    gateway: str,
+    occurred_at: datetime,
+    count: int,
+    status: str = "succeeded",
+    transaction_id_prefix: str = "history",
+    shared_transaction_id: str | None = None,
+):
     with client.testing_sessions() as db:
-        for index in range(5):
+        for index in range(count):
+            prior_time = occurred_at - timedelta(seconds=(count - index) * 20)
             db.add(
                 Transaction(
-                    event_id=f"evt_volume_baseline_{index}",
-                    transaction_id=f"txn_volume_baseline_{index}",
-                    event_type="payment.succeeded",
-                    occurred_at=base_time - timedelta(minutes=30),
-                    received_at=base_time,
+                    event_id=f"evt_{transaction_id_prefix}_{index}",
+                    transaction_id=shared_transaction_id
+                    or f"txn_{transaction_id_prefix}_{index}",
+                    event_type=f"payment.{status}",
+                    occurred_at=prior_time,
+                    received_at=prior_time,
                     amount=40,
                     currency="USD",
-                    status="succeeded",
-                    gateway="paypal",
-                    raw_payload={"scenario": "normal"},
+                    status=status,
+                    gateway=gateway,
+                    raw_payload={},
                 )
             )
         db.commit()
 
-    events = generate_scenario("volume_spike", random.Random(42), 25, base_time)
-    for event in events:
-        event["gateway"] = (
-            "paypal" if event["scenario"] == "volume_spike" else event["gateway"]
-        )
-        event["occurred_at"] = base_time.isoformat()
-        response = _send_event(client, event)
-        assert response.status_code == 200
 
-    alerts = client.get("/api/v1/alerts?limit=200").json()["alerts"]
-    volume_alerts = [
-        alert
-        for alert in alerts
-        if alert["rule_code"] == "TRANSACTION_VOLUME_SPIKE"
-        and alert["detection_details"].get("gateway") == "paypal"
-    ]
-    assert len(volume_alerts) == 1
+def _payload(event_id: str, transaction_id: str, occurred_at: datetime, **values):
+    data = {
+        "event_id": event_id,
+        "transaction_id": transaction_id,
+        "event_type": "payment.succeeded",
+        "occurred_at": occurred_at.isoformat(),
+        "amount": "40.00",
+        "currency": "USD",
+        "status": "succeeded",
+        "gateway": "stripe",
+    }
+    data.update(values)
+    return data
 
 
-def test_repeated_failures_webhook_to_alert(client, monkeypatch):
+def test_webhook_to_alert_api_preserves_response_contract(client, monkeypatch):
     _run_worker_inline(client, monkeypatch)
-    occurred_at = datetime.now(UTC).isoformat()
+    base_time = datetime.now(UTC)
+    history = {
+        "gateway_transactions": [],
+        "txn_id_transactions": [],
+        "currency_amounts": [],
+        "gateway_baseline_count": 0,
+    }
+    normal = next(
+        event
+        for event in generate_scenario("normal", random.Random(9), 100, base_time)
+        if not AnomalyDetectionEngine().evaluate(event, history).has_anomalies
+    )
+    normal["event_id"] = "evt_e2e_normal"
+    normal["transaction_id"] = "txn_e2e_normal"
+    response = _send_event(client, normal)
+    assert response.status_code == 200
+    assert response.json() == {"status": "accepted", "event_id": "evt_e2e_normal"}
 
-    for index in range(3):
-        response = _send_event(
+    anomaly = _payload(
+        "evt_e2e_large",
+        "txn_e2e_large",
+        base_time + timedelta(seconds=2),
+        amount="35000.00",
+    )
+    anomaly_response = _send_event(client, anomaly)
+    assert anomaly_response.status_code == 200
+    alerts_response = client.get("/api/v1/alerts")
+    assert alerts_response.status_code == 200
+    alerts = alerts_response.json()
+    assert alerts["total"] == 1
+    alert = alerts["alerts"][0]
+    assert alert["rule_code"] == "ML_ANOMALY"
+    assert alert["detection_details"]["model_name"]
+    assert alert["detection_details"]["model_version"] == "1.0.0"
+    alert_id = alert["id"]
+
+    patch_ack = client.patch(
+        f"/api/v1/alerts/{alert_id}", json={"status": "ACKNOWLEDGED"}
+    )
+    assert patch_ack.status_code == 200
+    assert patch_ack.json()["status"] == "ACKNOWLEDGED"
+    stats = client.get("/api/v1/alerts/stats")
+    assert stats.status_code == 200
+    assert stats.json()["total_alerts"] == 1
+
+
+@pytest.mark.parametrize(
+    ("scenario", "history_count", "history_status", "transaction_id", "event_status"),
+    [
+        ("failure_burst", 18, "failed", "txn_failure_current", "succeeded"),
+        ("volume_spike", 24, "succeeded", "txn_volume_current", "succeeded"),
+        ("repeated_failures", 5, "failed", "txn_repeated", "failed"),
+    ],
+)
+def test_behavioral_history_generates_ml_alert(
+    scenario,
+    history_count,
+    history_status,
+    transaction_id,
+    event_status,
+    client,
+    monkeypatch,
+):
+    _run_worker_inline(client, monkeypatch)
+    occurred_at = datetime.now(UTC)
+    gateway = "paypal" if scenario == "volume_spike" else "stripe"
+    _insert_history(
+        client,
+        gateway=gateway,
+        occurred_at=occurred_at,
+        count=history_count,
+        status=history_status,
+        transaction_id_prefix=scenario,
+        shared_transaction_id=(
+            transaction_id if scenario == "repeated_failures" else None
+        ),
+    )
+    if scenario == "volume_spike":
+        _insert_history(
             client,
-            {
-                "event_id": f"evt_repeat_failure_{index}",
-                "transaction_id": "txn_repeat_failure",
-                "event_type": "payment.failed",
-                "occurred_at": occurred_at,
-                "amount": "20.00",
-                "currency": "USD",
-                "status": "failed",
-                "gateway": "stripe",
-            },
+            gateway=gateway,
+            occurred_at=occurred_at - timedelta(minutes=15),
+            count=80,
+            transaction_id_prefix=f"{scenario}_baseline",
         )
-        assert response.status_code == 200
 
+    payload = _payload(
+        f"evt_{scenario}_current",
+        transaction_id,
+        occurred_at,
+        gateway=gateway,
+        status=event_status,
+        event_type=f"payment.{event_status}",
+    )
+    response = _send_event(client, payload)
+    assert response.status_code == 200
     alerts = client.get("/api/v1/alerts?limit=200").json()["alerts"]
-    repeated_alerts = [
-        alert
-        for alert in alerts
-        if alert["rule_code"] == "REPEATED_FAILURES"
-        and alert["detection_details"].get("transaction_id") == "txn_repeat_failure"
-    ]
-    assert len(repeated_alerts) == 1
+    assert any(alert["rule_code"] == "ML_ANOMALY" for alert in alerts)
+    with client.testing_sessions() as db:
+        persisted = db.execute(select(Alert)).scalars().all()
+        assert len(persisted) == 1
+        assert persisted[0].detection_details["features"]

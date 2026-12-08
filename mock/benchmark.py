@@ -1,106 +1,64 @@
 from __future__ import annotations
 
-import random
 import time
-from datetime import UTC, datetime
 
 from backend.app.detection.engine import AnomalyDetectionEngine
+from backend.app.detection.model import load_model
+from backend.app.detection.train import make_evaluation_records
 
 
-def run_benchmark():
+def run_benchmark() -> None:
+    bundle = load_model()
     engine = AnomalyDetectionEngine()
-    total_evals = 1000
+    records = make_evaluation_records(seed=2025, normal_count=100, anomaly_count=30)
+    confusion = {
+        "true_positive": 0,
+        "false_positive": 0,
+        "true_negative": 0,
+        "false_negative": 0,
+    }
+    for transaction, history, expected, _scenario in records:
+        result = engine.evaluate(transaction, history)
+        predicted = result.has_anomalies
+        if expected and predicted:
+            confusion["true_positive"] += 1
+        elif not expected and predicted:
+            confusion["false_positive"] += 1
+        elif not expected and not predicted:
+            confusion["true_negative"] += 1
+        else:
+            confusion["false_negative"] += 1
 
+    iterations = 1000
     start = time.perf_counter()
-    for i in range(total_evals):
-        txn = {
-            "event_id": f"bench_{i}",
-            "transaction_id": f"txn_{i}",
-            "amount": 100.0 + (i % 50),
-            "currency": "USD",
-            "gateway": "stripe",
-            "status": "succeeded",
-            "occurred_at": datetime.now(UTC),
-        }
-        history = {
-            "gateway_transactions": [],
-            "txn_id_transactions": [],
-            "gateway_current_count": 10,
-            "gateway_baseline_count": 10,
-        }
-        engine.evaluate(txn, history)
-    duration = time.perf_counter() - start
-    avg_latency_ms = (duration / total_evals) * 1000
-    ops_per_sec = total_evals / duration
-
-    print("=== RevenueGuard Benchmark Results ===")
-    print(f"Total Evaluations: {total_evals}")
-    print(f"Total Duration:    {duration:.4f}s")
-    print(f"Average Latency:   {avg_latency_ms:.4f} ms/eval")
-    print(f"Throughput:        {ops_per_sec:.2f} evals/sec\n")
-
-    rng = random.Random(42)
-    labeled_samples = []
-
-    for i in range(100):
-        labeled_samples.append(
-            (
-                {
-                    "event_id": f"norm_{i}",
-                    "transaction_id": f"txn_norm_{i}",
-                    "amount": rng.randint(10, 4500),
-                    "currency": "USD",
-                    "gateway": "stripe",
-                    "status": "succeeded",
-                    "occurred_at": datetime.now(UTC),
-                },
-                False,
-            )
+    for index in range(iterations):
+        engine.evaluate(
+            records[index % len(records)][0], records[index % len(records)][1]
         )
+    elapsed = time.perf_counter() - start
+    average_ms = elapsed * 1000 / iterations
+    throughput = iterations / elapsed
+    true_positive = confusion["true_positive"]
+    false_positive = confusion["false_positive"]
+    true_negative = confusion["true_negative"]
+    false_negative = confusion["false_negative"]
+    precision = true_positive / max(1, true_positive + false_positive)
+    recall = true_positive / max(1, true_positive + false_negative)
+    false_positive_rate = false_positive / max(1, false_positive + true_negative)
 
-    for i in range(50):
-        labeled_samples.append(
-            (
-                {
-                    "event_id": f"anom_{i}",
-                    "transaction_id": f"txn_anom_{i}",
-                    "amount": rng.randint(6000, 50000),
-                    "currency": "USD",
-                    "gateway": "stripe",
-                    "status": "succeeded",
-                    "occurred_at": datetime.now(UTC),
-                },
-                True,
-            )
-        )
-
-    tp = fp = tn = fn = 0
-    for txn, true_label in labeled_samples:
-        res = engine.evaluate(
-            txn, {"gateway_current_count": 10, "gateway_baseline_count": 10}
-        )
-        pred_label = res.has_anomalies
-        if pred_label and true_label:
-            tp += 1
-        elif pred_label and not true_label:
-            fp += 1
-        elif not pred_label and not true_label:
-            tn += 1
-        elif not pred_label and true_label:
-            fn += 1
-
-    precision = tp / (tp + fp) if (tp + fp) > 0 else 0.0
-    recall = tp / (tp + fn) if (tp + fn) > 0 else 0.0
-    fpr = fp / (fp + tn) if (fp + tn) > 0 else 0.0
-
-    print("=== Quality Metrics (Synthetic Labeled Set) ===")
-    print(f"True Positives:  {tp}")
-    print(f"False Positives: {fp}")
-    print(f"True Negatives:  {tn}")
-    print(f"False Negatives: {fn}")
-    print(f"Precision:       {precision:.2%}")
-    print(f"Recall:          {recall:.2%}")
-    print(f"FPR:             {fpr:.2%}")
+    print(
+        f"Model: {bundle['metadata']['model_name']} {bundle['metadata']['model_version']}"
+    )
+    print(f"Synthetic evaluation records: {len(records)}")
+    print(f"Confusion matrix: {confusion}")
+    print(f"Precision: {precision:.2%}")
+    print(f"Recall: {recall:.2%}")
+    print(f"False-positive rate: {false_positive_rate:.2%}")
+    print(f"Average inference latency: {average_ms:.4f} ms")
+    print(f"Inference throughput: {throughput:.2f} evaluations/second")
+    print(
+        "Metrics describe this synthetic dataset only, not production fraud accuracy."
+    )
 
 
 if __name__ == "__main__":

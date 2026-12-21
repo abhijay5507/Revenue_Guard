@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session
 
 from backend.app.db.session import get_db
 from backend.app.schemas.alert import (
+    AlertFeedbackRequest,
     AlertListResponse,
     AlertResponse,
     AlertStatsResponse,
@@ -18,6 +19,7 @@ from backend.app.services.alerts import (
     get_alert_by_id,
     get_alert_stats,
     get_alerts,
+    record_alert_feedback,
     update_alert_status,
 )
 
@@ -114,3 +116,27 @@ def patch_alert_status(
             detail=f"Alert {alert_id} not found",
         )
     return AlertResponse.model_validate(alert)
+
+
+@router.post("/{alert_id}/feedback", response_model=AlertResponse)
+def submit_alert_feedback(
+    alert_id: int,
+    body: AlertFeedbackRequest,
+    db: Annotated[Session, Depends(get_db)],
+) -> AlertResponse:
+    """Attach a human-in-the-loop label (true_positive / false_positive / unsure) to an alert."""
+    try:
+        alert = record_alert_feedback(db, alert_id, body.label, body.note)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=str(exc),
+        ) from None
+
+    if alert is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Alert {alert_id} not found",
+        )
+    return AlertResponse.model_validate(alert)
+

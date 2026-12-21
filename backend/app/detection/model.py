@@ -14,6 +14,7 @@ from sklearn.ensemble import IsolationForest
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder, StandardScaler
 
+from backend.app.detection.explain import explain_features
 from backend.app.detection.features import (
     CATEGORICAL_FEATURES,
     FEATURE_NAMES,
@@ -39,6 +40,8 @@ class ModelPrediction:
     risk_score: float
     threshold: float
     metadata: dict[str, Any]
+    top_contributors: tuple[dict[str, Any], ...] = ()
+    explanation_summary: str = ""
 
 
 def create_pipeline(
@@ -132,9 +135,14 @@ def predict_features(features: dict[str, float | str]) -> ModelPrediction:
     row = np.asarray([[features[name] for name in FEATURE_NAMES]], dtype=object)
     bundle = load_model()
     model = bundle["model"]
-    is_anomaly = bool(model.predict(row)[0] == -1)
+    estimator = model.named_steps["model"]
+    threshold = float(estimator.offset_)
+
+    # Single tree-traversal pass: mathematically identical to decision_function and predict.
     raw_score = float(model.score_samples(row)[0])
-    decision_score = float(model.decision_function(row)[0])
+    decision_score = raw_score - threshold
+    is_anomaly = decision_score < 0.0
+
     reference_scores = bundle["reference_scores"]
     normal_percentile = float(
         np.searchsorted(reference_scores, raw_score, side="left")
@@ -145,14 +153,17 @@ def predict_features(features: dict[str, float | str]) -> ModelPrediction:
         risk_score = max(75.0, risk_score)
     else:
         risk_score = min(74.0, risk_score)
-    estimator = model.named_steps["model"]
+
+    explanation = explain_features(features, bundle.get("feature_baselines"))
     return ModelPrediction(
         is_anomaly=is_anomaly,
         raw_anomaly_score=raw_score,
         decision_score=decision_score,
         risk_score=float(round(risk_score, 2)),
-        threshold=float(estimator.offset_),
+        threshold=threshold,
         metadata=bundle["metadata"],
+        top_contributors=tuple(explanation["top_contributors"]),
+        explanation_summary=str(explanation["summary"]),
     )
 
 

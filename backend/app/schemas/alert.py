@@ -44,3 +44,24 @@ class AlertStatsResponse(BaseModel):
     by_severity: dict[str, int]
     by_rule: dict[str, int]
     recent_24h: int
+
+
+class AlertFeedbackRequest(BaseModel):
+    label: str = Field(
+        description="Operator label: true_positive, false_positive, or unsure",
+        pattern="^(true_positive|false_positive|unsure)$",
+    )
+    note: str | None = Field(
+        default=None,
+        max_length=500,
+        description="Optional context for future retraining or review",
+    )
+
+
+class FeedbackSummaryResponse(BaseModel):
+    total_labeled: int
+    true_positive: int
+    false_positive: int
+    unsure: int
+    empirical_precision: float | None = None
+

@@ -45,6 +45,8 @@ class AnomalyDetectionEngine:
                 f"(calibrated risk score {prediction.risk_score:.1f}/100; "
                 f"raw score {prediction.raw_anomaly_score:.6f})"
             )
+            if prediction.explanation_summary:
+                reason = f"{reason}. {prediction.explanation_summary}"
             reasons.append(reason)
             rules.append(
                 RuleResult(
@@ -62,6 +64,8 @@ class AnomalyDetectionEngine:
                         "threshold": prediction.threshold,
                         "contamination": prediction.metadata["contamination"],
                         "calibration_method": prediction.metadata["calibration_method"],
+                        "explanation_summary": prediction.explanation_summary,
+                        "top_contributors": list(prediction.top_contributors),
                         "features": features,
                     },
                 )

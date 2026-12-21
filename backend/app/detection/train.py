@@ -9,7 +9,12 @@ from typing import Any
 import numpy as np
 import sklearn
 
-from backend.app.detection.features import FEATURE_NAMES, extract_features
+from backend.app.detection.explain import compute_feature_baselines
+from backend.app.detection.features import (
+    FEATURE_NAMES,
+    NUMERIC_FEATURES,
+    extract_features,
+)
 from backend.app.detection.model import (
     MODEL_ARTIFACT_PATH,
     MODEL_FORMAT_VERSION,
@@ -177,6 +182,11 @@ def train_model(
     model.fit(training_matrix)
     reference_scores = model.score_samples(reference_matrix)
     threshold = float(model.named_steps["model"].offset_)
+    feature_baselines = compute_feature_baselines(training_rows)
+    reference_features = {
+        name: [round(float(row[name]), 6) for row in reference_rows]
+        for name in NUMERIC_FEATURES
+    }
     metadata = {
         "model_name": MODEL_NAME,
         "model_version": MODEL_VERSION,
@@ -189,6 +199,7 @@ def train_model(
         "contamination": contamination,
         "decision_threshold": threshold,
         "calibration_method": "empirical lower-tail rank from held-out normal score_samples",
+        "explainability_method": "robust z-score deviation against normal training baseline",
         "training_dataset_source": "synthetic normal scenario generator; no anomaly scenarios included",
         "random_seed": seed,
     }
@@ -197,6 +208,8 @@ def train_model(
         "metadata": metadata,
         "feature_names": list(FEATURE_NAMES),
         "reference_scores": np.asarray(reference_scores, dtype=float),
+        "feature_baselines": feature_baselines,
+        "reference_features": reference_features,
     }
     write_artifact(bundle, artifact_path)
     return metadata

@@ -209,3 +209,69 @@ def get_alert_stats(db: Session) -> dict[str, Any]:
         "by_rule": by_rule,
         "recent_24h": recent_count,
     }
+
+
+def record_alert_feedback(
+    db: Session,
+    alert_id: int,
+    label: str,
+    note: str | None = None,
+) -> Alert | None:
+    """Persist human-in-the-loop operator label inside alert detection_details."""
+    alert = get_alert_by_id(db, alert_id)
+    if alert is None:
+        return None
+
+    valid_labels = {"true_positive", "false_positive", "unsure"}
+    normalized = label.strip().lower()
+    if normalized not in valid_labels:
+        raise ValueError(
+            f"Invalid feedback label '{label}'. Must be one of {valid_labels}"
+        )
+
+    now = datetime.now(UTC)
+    details = dict(alert.detection_details or {})
+    details["operator_feedback"] = {
+        "label": normalized,
+        "note": note,
+        "labeled_at": now.isoformat(),
+    }
+    alert.detection_details = details
+    alert.updated_at = now
+
+    try:
+        db.commit()
+        db.refresh(alert)
+        return alert
+    except SQLAlchemyError:
+        db.rollback()
+        logger.exception("Failed to record feedback for alert %d", alert_id)
+        raise
+
+
+def get_feedback_summary(db: Session) -> dict[str, Any]:
+    """Summarize operator-provided feedback labels for model precision tracking."""
+    rows = db.execute(select(Alert.detection_details)).scalars().all()
+    counts = {"true_positive": 0, "false_positive": 0, "unsure": 0}
+    for details in rows:
+        if not isinstance(details, dict):
+            continue
+        feedback = details.get("operator_feedback")
+        if not isinstance(feedback, dict):
+            continue
+        label = feedback.get("label")
+        if label in counts:
+            counts[label] += 1
+    total_labeled = sum(counts.values())
+    denom = counts["true_positive"] + counts["false_positive"]
+    empirical_precision = (
+        round(counts["true_positive"] / denom, 4) if denom > 0 else None
+    )
+    return {
+        "total_labeled": total_labeled,
+        "true_positive": counts["true_positive"],
+        "false_positive": counts["false_positive"],
+        "unsure": counts["unsure"],
+        "empirical_precision": empirical_precision,
+    }
+

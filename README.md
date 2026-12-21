@@ -8,11 +8,14 @@ The unsupervised model flags transactions that differ from its synthetic normal 
 
 - HMAC-SHA256 webhook verification and idempotent event persistence.
 - Asynchronous event processing through Celery with Redis as the broker.
-- Offline Isolation Forest training with a reproducible synthetic normal dataset.
+- Offline Isolation Forest training with a reproducible synthetic normal dataset and persisted feature baselines.
 - Shared deterministic feature extraction at training and inference time.
-- Held-out reference-score calibration and explainable model details in alerts.
-- Deduplicated persistent alerts and APIs for querying and managing alert status.
-- Synthetic scenario generation and a benchmark with confusion matrix, precision, recall, false-positive rate, latency, and throughput.
+- Single-pass `score_samples` inference with held-out reference-score calibration.
+- Per-alert feature-level explainability (`top_contributors` and robust z-score deviation summaries).
+- Deduplicated persistent alerts with human-in-the-loop feedback labeling (`true_positive`, `false_positive`, `unsure`).
+- Multi-model experiment suite comparing `ZScoreBaseline`, `IsolationForest`, `LocalOutlierFactor`, `OneClassSVM`, and an IF+LOF ensemble.
+- PSI and two-sample Kolmogorov–Smirnov drift monitoring for features and anomaly scores.
+- Synthetic scenario generation and a benchmark with confusion matrix, precision, recall, F1, false-positive rate, ROC-AUC, PR-AUC, per-scenario breakdown, latency percentiles (`p50`/`p95`/`p99`), and throughput.
 
 ## Technology stack
 
@@ -66,23 +69,24 @@ The shared feature extractor produces:
 
 Browser, country, and provider error code are not currently model features. Currency affects the historical amount normalization and fallback baseline. The feature names and order are stored in the artifact and checked at load time.
 
-The model's `predict` result decides whether an event triggers an alert. `score_samples` returns a raw ranking score where lower values are more abnormal. A 0–100 risk score is derived from the empirical lower-tail rank against a separate held-out normal reference set; it is not a probability. Alert decisions are clamped to scores of at least 75, while non-alert decisions are capped at 74. Existing LOW, MEDIUM, HIGH, and CRITICAL severity mapping is retained.
+The model's decision is computed from a single `score_samples` tree-traversal pass: `decision_score = raw_score - offset_`, flagging anomalies when `decision_score < 0` (mathematically identical to `IsolationForest.predict` and `decision_function`, ~3× faster than calling all three separately). `score_samples` returns a raw ranking score where lower values are more abnormal. A 0–100 risk score is derived from the empirical lower-tail rank against a separate held-out normal reference set; it is not a probability. Alert decisions are clamped to scores of at least 75, while non-alert decisions are capped at 74. Existing LOW, MEDIUM, HIGH, and CRITICAL severity mapping is retained.
+
+Training also persists robust per-feature baseline statistics (`median`, `IQR`, `MAD`, `p05`/`p95`/`p99`, and quantile histogram edges) and held-out `reference_features` inside the artifact. At inference time, each anomaly alert includes `top_contributors` and a human-readable `explanation_summary` ranking numeric features by robust z-score deviation (near-constant baseline features are skipped to avoid noisy scores).
 
 Model parameters currently use a fixed seed and 7% contamination by default. Adjust the contamination setting only after evaluating the trade-off between false positives and missed anomalies on data relevant to the intended deployment.
 
 ## Repository layout
 
 ```text
-backend/app/api/routes/       Webhook and alert endpoints
-backend/app/detection/        Features, model loading, inference, schemas, and training
+backend/app/api/routes/       Webhook, alert, and ML observability endpoints
+backend/app/detection/        Features, model loading/inference, explainability, drift, experiments, schemas, and training
 backend/app/models/           Transaction and alert SQLAlchemy models
-backend/app/services/         Transaction persistence and alert queries
+backend/app/services/         Transaction persistence, alert queries, and feedback labeling
 backend/app/workers/          Celery configuration and event processing task
 migrations/                   Alembic environment and schema history
-mock/                         Synthetic event generator and model benchmark
-tests/                        Unit, integration, model, and end-to-end tests
-artifacts/                    Locally trained model and JSON metadata, ignored by Git
-ML_MODEL_GUIDE.md             Model design, training, evaluation, and limitations
+mock/                         Synthetic event generator and upgraded benchmark
+tests/                        Unit, integration, model, ML upgrade, and end-to-end tests
+artifacts/                    Locally trained model, metadata, and experiment reports (ignored by Git)
 ```
 
 ## Requirements and setup
@@ -139,7 +143,25 @@ Evaluate using a separate deterministic synthetic set and a different seed:
 python -m mock.benchmark
 ```
 
-The benchmark includes normal, large payment, failure burst, volume spike, and repeated failure examples. It reports confusion matrix, precision, recall, false-positive rate, average feature-plus-model inference latency, and throughput. Metrics characterize only this synthetic dataset and are not production accuracy estimates.
+The benchmark includes normal, large payment, failure burst, volume spike, and repeated failure examples. It reports confusion matrix, precision, recall, F1, false-positive rate, ROC-AUC, PR-AUC (Average Precision), per-scenario breakdown, latency percentiles (`mean`, `p50`, `p95`, `p99`), throughput, and a sample feature explanation.
+
+Run the multi-model experiment suite to compare `ZScoreBaseline`, `IsolationForest`, `LocalOutlierFactor`, `OneClassSVM`, and an IF+LOF ensemble on the same split:
+
+```powershell
+python -m backend.app.detection.experiments --train-records 1500 --eval-seed 2025
+```
+
+This saves a structured JSON report to `artifacts/experiments/latest_benchmark.json` (served by `GET /api/v1/ml/experiments`). Latest synthetic comparison:
+
+| Model | Precision | Recall | F1 | FPR | ROC-AUC | PR-AUC | ms/evt |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `zscore_baseline` | 100.00% | 17.50% | 29.79% | 0.00% | 0.5875 | 0.6250 | 0.0044 |
+| `isolation_forest` | 88.51% | 64.17% | 74.40% | 10.00% | 0.9315 | 0.8998 | 0.0493 |
+| `local_outlier_factor` | 94.49% | 100.00% | 97.17% | 7.00% | 1.0000 | 1.0000 | 0.0500 |
+| `one_class_svm` | 91.60% | 100.00% | 95.62% | 11.00% | 1.0000 | 1.0000 | 0.0131 |
+| `ensemble_if_lof` | 91.60% | 100.00% | 95.62% | 11.00% | 0.9677 | 0.9592 | 0.0993 |
+
+Metrics characterize only this synthetic dataset and are not production accuracy estimates.
 
 ## Run the API and Celery worker
 
@@ -178,22 +200,31 @@ Send a JSON object to `POST /api/v1/webhooks/payment` with `X-RevenueGuard-Signa
 
 Required fields are `event_id`, `transaction_id`, `event_type`, timezone-aware `occurred_at`, decimal `amount`, three-letter `currency`, `status` (`succeeded`, `failed`, or `pending`), and `gateway`. Optional fields include `browser`, `country`, and `error_code`; additional provider fields are retained in the raw payload.
 
-## Alert API
+## Alert and ML observability API
 
 | Method | Path | Behavior |
 | --- | --- | --- |
 | GET | `/api/v1/alerts` | List alerts with optional severity, status, and date filters; `offset` and `limit` pagination |
-| GET | `/api/v1/alerts/{alert_id}` | Retrieve an alert |
+| GET | `/api/v1/alerts/{alert_id}` | Retrieve an alert (including `top_contributors` and `explanation_summary`) |
 | PATCH | `/api/v1/alerts/{alert_id}` | Set `OPEN`, `ACKNOWLEDGED`, or `RESOLVED` status |
+| POST | `/api/v1/alerts/{alert_id}/feedback` | Label an alert as `true_positive`, `false_positive`, or `unsure` with optional note |
 | GET | `/api/v1/alerts/stats` | Counts by status, severity, and detection code |
+| GET | `/api/v1/ml/model` | Active model metadata, feature schema, and baseline availability |
+| GET | `/api/v1/ml/drift` | PSI and KS-test drift report for recent alert features and anomaly scores |
+| GET | `/api/v1/ml/feedback/summary` | Operator feedback counts and empirical precision |
+| GET | `/api/v1/ml/experiments` | Latest saved multi-model benchmark report |
 
 PowerShell examples:
 
 ```powershell
 Invoke-RestMethod "http://127.0.0.1:8000/api/v1/alerts?status=OPEN&limit=20"
 Invoke-RestMethod "http://127.0.0.1:8000/api/v1/alerts/stats"
+Invoke-RestMethod "http://127.0.0.1:8000/api/v1/ml/model"
+Invoke-RestMethod "http://127.0.0.1:8000/api/v1/ml/drift"
+Invoke-RestMethod "http://127.0.0.1:8000/api/v1/ml/feedback/summary"
 $alert = (Invoke-RestMethod "http://127.0.0.1:8000/api/v1/alerts?limit=1").alerts[0]
 Invoke-RestMethod -Method Patch -Uri "http://127.0.0.1:8000/api/v1/alerts/$($alert.id)" -ContentType "application/json" -Body '{"status":"ACKNOWLEDGED"}'
+Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:8000/api/v1/alerts/$($alert.id)/feedback" -ContentType "application/json" -Body '{"label":"true_positive","note":"Confirmed failure burst"}'
 ```
 
 ## Tests and code quality
@@ -216,3 +247,11 @@ The test fixture trains a real deterministic Isolation Forest artifact in a temp
 - Currency normalization uses each currency's historical baseline and does not convert currencies.
 - Repeated failure counts use `transaction_id`; no customer identifier is required or added.
 - The service does not execute payments or automatically block transactions.
+
+## Planned next steps
+
+- Integrate a real-world public payment/fraud dataset alongside the synthetic generator for non-circular evaluation.
+- Upgrade and retrain the active detector (e.g., supervised/hybrid LightGBM/XGBoost or tuned `LocalOutlierFactor`/ensemble) based on benchmark and operator-feedback results.
+- Expand feature engineering to leverage `error_code`, `country`, and `browser` signals.
+- Add authentication/authorization for alert and ML observability endpoints before any shared deployment.
+
